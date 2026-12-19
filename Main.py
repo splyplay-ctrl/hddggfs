@@ -59,6 +59,32 @@ HEADERS = {
 
 SCRAPE_SEMAPHORE = asyncio.Semaphore(3)
 
+# Приоритетные авторы учебников (Макарычев, Миндюк и остальные популярные)
+PRIORITY_AUTHORS = (
+    "макарычев",
+    "миндюк",
+    "нешков",
+    "суворова",
+    "мерзляк",
+    "полонский",
+    "виленкин",
+    "жохов",
+    "дорофеев",
+    "шарыгин",
+    "алимов",
+    "мордкович",
+    "атанасян",
+    "бутузов",
+    "погорелов",
+    "ладыженская",
+    "тростенцова",
+    "баранов",
+    "разумовская",
+    "перышкин",
+    "габриелян",
+    "рудзитис",
+)
+
 
 # ----------------------------- FSM ----------------------------- #
 class GDZState(StatesGroup):
@@ -158,8 +184,22 @@ async def fetch_html(session: aiohttp.ClientSession, url: str) -> Optional[str]:
         return None
 
 
+def _book_sort_key(item: tuple[str, str]) -> tuple[int, str]:
+    title_lower = item[0].lower()
+    url_lower = item[1].lower()
+    if "makarychev" in url_lower or "mindyuk" in url_lower:
+        return (-1, title_lower)
+    for idx, author in enumerate(PRIORITY_AUTHORS):
+        if author in title_lower or author in url_lower:
+            return (idx, title_lower)
+    return (len(PRIORITY_AUTHORS), title_lower)
+
+
 async def search_books(
-    session: aiohttp.ClientSession, grade: str, subject_slug: str
+    session: aiohttp.ClientSession,
+    grade: str,
+    subject_slug: str,
+    author_query: Optional[str] = None,
 ) -> list[tuple[str, str]]:
     url = f"{BASE_URL}/class-{grade}/{subject_slug}/"
     html = await fetch_html(session, url)
@@ -177,17 +217,25 @@ async def search_books(
         if href.rstrip("/") == f"/class-{grade}/{subject_slug}":
             continue
         title = " ".join(link.get_text(" ", strip=True).split())
-        if len(title) < 4:
+        if len(title) < 5:
             continue
+        if any(bad in href.lower() for bad in ("#", "filter", "page-", "feedback")):
+            continue
+
         full_url = urljoin(BASE_URL, href)
         if full_url in seen:
             continue
         seen.add(full_url)
-        books.append((title[:60], full_url))
-        if len(books) >= 12:
-            break
+        books.append((title[:70], full_url))
 
-    return books
+    if author_query:
+        q = author_query.strip().lower()
+        filtered = [b for b in books if q in b[0].lower() or q in b[1].lower()]
+        if filtered:
+            books = filtered
+
+    books.sort(key=_book_sort_key)
+    return books[:20]
 
 
 async def parse_task_solution(
@@ -274,11 +322,25 @@ def subjects_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def books_kb(books: list[tuple[str, str]]) -> InlineKeyboardMarkup:
+def books_kb(books: list[tuple[str, str]], page: int = 0, page_size: int = 8) -> InlineKeyboardMarkup:
+    total = len(books)
+    start = page * page_size
+    end = start + page_size
+    slice_books = books[start:end]
+
     buttons = [
-        [InlineKeyboardButton(text=title, callback_data=f"book:{idx}")]
-        for idx, (title, _) in enumerate(books)
+        [InlineKeyboardButton(text=title, callback_data=f"book:{start + idx}")]
+        for idx, (title, _) in enumerate(slice_books)
     ]
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton(text="⬅️", callback_data=f"books_page:{page - 1}"))
+    if end < total:
+        nav_row.append(InlineKeyboardButton(text="➡️", callback_data=f"books_page:{page + 1}"))
+    if nav_row:
+        buttons.append(nav_row)
+
     buttons.append([InlineKeyboardButton(text="⬅️ Назад к предметам", callback_data="back:subjects")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -348,21 +410,40 @@ async def select_subject(
 
     await call.message.edit_text("Ищу учебники на сайте...")
     books = await search_books(http_session, grade, subject_slug)
-    await state.update_data(subject=subject_slug, books=books)
+    await state.update_data(subject=subject_slug, books=books, books_page=0)
 
     if not books:
         await state.set_state(GDZState.entering_book)
         await call.message.edit_text(
-            "Не удалось автоматически получить список учебников (возможно, сайт изменил разметку или включил защиту).\n\n"
-            f"Отправь прямую ссылку на учебник с <b>{BASE_URL}</b> или нажми /start для другого предмета."
+            "Не удалось автоматически получить список учебников.\n\n"
+            "Напиши фамилию автора (например: <code>Макарычев</code>) "
+            f"или отправь прямую ссылку с <b>{BASE_URL}</b>."
         )
         await call.answer()
         return
 
     await state.set_state(GDZState.entering_book)
     await call.message.edit_text(
-        f"Найдено учебников для <b>{grade} класса</b>.\nВыбери нужный (или просто пришли ссылку на учебник):",
-        reply_markup=books_kb(books),
+        f"Найдено учебников для <b>{grade} класса</b> (сначала Макарычев/Миндюк и топ-авторы).\n"
+        "Выбери кнопкой, напиши фамилию автора или пришли ссылку:",
+        reply_markup=books_kb(books, page=0),
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("books_page:"))
+async def paginate_books(call: CallbackQuery, state: FSMContext) -> None:
+    page = int(call.data.split(":", 1)[1])
+    data = await state.get_data()
+    books = data.get("books", [])
+    grade = data.get("grade", "?")
+    if not books:
+        await call.answer("Список пуст", show_alert=True)
+        return
+    await state.update_data(books_page=page)
+    await call.message.edit_text(
+        f"Учебники для <b>{grade} класса</b> (стр. {page + 1}):",
+        reply_markup=books_kb(books, page=page),
     )
     await call.answer()
 
@@ -386,16 +467,35 @@ async def select_book_button(call: CallbackQuery, state: FSMContext) -> None:
 
 
 @router.message(GDZState.entering_book)
-async def select_book_url(message: Message, state: FSMContext) -> None:
+async def select_book_url_or_author(
+    message: Message, state: FSMContext, http_session: aiohttp.ClientSession
+) -> None:
     text = (message.text or "").strip()
-    if not text.startswith(("http://", "https://")):
+    if text.startswith(("http://", "https://")):
+        await state.update_data(book_url=text, book_title=text)
+        await state.set_state(GDZState.entering_task)
+        await message.answer("Ссылка принята. Теперь напиши номер задания:")
+        return
+
+    data = await state.get_data()
+    grade = str(data.get("grade", ""))
+    subject = str(data.get("subject", ""))
+    if not grade or not subject:
+        await message.answer("Сессия устарела. Нажми /start")
+        return
+
+    books = await search_books(http_session, grade, subject, author_query=text)
+    if not books:
         await message.answer(
-            "Пожалуйста, выбери учебник кнопкой выше или отправь корректную ссылку (http/https)."
+            "По этому автору ничего не нашлось. Попробуй другую фамилию или пришли прямую ссылку на учебник."
         )
         return
-    await state.update_data(book_url=text, book_title=text)
-    await state.set_state(GDZState.entering_task)
-    await message.answer("Ссылка принята. Теперь напиши номер задания:")
+
+    await state.update_data(books=books, books_page=0)
+    await message.answer(
+        f"Результаты по запросу <b>{text}</b>:",
+        reply_markup=books_kb(books, page=0),
+    )
 
 
 @router.message(GDZState.entering_task)
