@@ -275,23 +275,81 @@ async def parse_task_solution(
     images: list[str] = []
     seen_imgs = set()
 
-    for img in task_soup.select("img"):
-        src = img.get("src") or img.get("data-src") or ""
-        if not src:
+    # Ищем картинки только внутри контейнера с решением (и отсеиваем обложки/эмодзи/логотипы)
+    containers = task_soup.select(
+        ".task-img-container, .solution-img, .exercise-img, .task-solution, "
+        ".sp-body, .entry-content, article, main"
+    )
+    img_nodes = []
+    for c in containers:
+        img_nodes.extend(c.select("img"))
+    if not img_nodes:
+        img_nodes = task_soup.select("img")
+
+    candidates: list[tuple[int, str]] = []
+    for img in img_nodes:
+        raw_src = (
+            img.get("data-src")
+            or img.get("data-lazy-src")
+            or img.get("data-original")
+            or img.get("src")
+            or ""
+        ).strip()
+        if not raw_src:
             continue
-        full_src = urljoin(BASE_URL, src)
+        full_src = urljoin(BASE_URL, raw_src)
         lower_src = full_src.lower()
+
+        # Жёсткий чёрный список: обложки, эмодзи, реакции, логотипы, соцсети, реклама
         if any(
             bad in lower_src
-            for bad in ("logo", "icon", "avatar", "banner", "counter", "favicon", ".svg")
+            for bad in (
+                "logo", "icon", "avatar", "banner", "counter", "favicon", ".svg",
+                "cover", "book-cover", "books/", "emoji", "smile", "reaction",
+                "fire", "like", "dislike", "thumb", "rating", "vote", "ads",
+                "promo", "share", "sprite", "placeholder", "blank", "gdz-ru",
+            )
         ):
             continue
-        if any(ext in lower_src for ext in (".png", ".jpg", ".jpeg", ".webp")):
-            if full_src not in seen_imgs:
-                seen_imgs.add(full_src)
-                images.append(full_src)
 
-    return task_url, images[:5]
+        if not any(ext in lower_src for ext in (".png", ".jpg", ".jpeg", ".webp")):
+            continue
+
+        # Проверяем размеры из атрибутов, если они есть
+        def _to_int(val: Optional[str]) -> int:
+            if not val:
+                return 0
+            digits = re.findall(r"\d+", val)
+            return int(digits[0]) if digits else 0
+
+        w = _to_int(img.get("width") or img.get("data-width"))
+        h = _to_int(img.get("height") or img.get("data-height"))
+        if (w and w < 220) or (h and h < 120):
+            continue
+        # Обложки книг обычно портретные/квадратные мелкие или в блоках с book/cover
+        cls_and_alt = " ".join(
+            [
+                " ".join(img.get("class") or []),
+                img.get("alt") or "",
+                " ".join((img.parent.get("class") or []) if img.parent else []),
+            ]
+        ).lower()
+        if any(bad in cls_and_alt for bad in ("cover", "emoji", "reaction", "rating", "logo", "header", "footer")):
+            continue
+
+        score = 0
+        if any(good in lower_src for good in ("task", "nomer", "zadanie", "resheb", "otvet", "upload", "img")):
+            score += 3
+        if w >= 400 or h >= 250:
+            score += 2
+        if full_src not in seen_imgs:
+            seen_imgs.add(full_src)
+            candidates.append((score, full_src))
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    images = [u for _, u in candidates[:3]]
+
+    return task_url, images
 
 
 # ----------------------------- KEYBOARDS ----------------------------- #
