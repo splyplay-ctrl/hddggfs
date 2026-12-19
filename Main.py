@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -14,6 +15,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -39,6 +41,8 @@ def get_railway_token() -> str:
 BOT_TOKEN = get_railway_token()
 DB_PATH = os.getenv("DB_PATH", "gdz_cache.db").strip() or "gdz_cache.db"
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "15"))
+MAX_IMAGES = int(os.getenv("MAX_IMAGES", "1"))
+PLAYWRIGHT_CLEAN = os.getenv("PLAYWRIGHT_CLEAN", "0").strip().lower() in ("1", "true", "yes")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,7 +50,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("gdz_bot")
 
-# Базовый источник (можно заменить на любой другой сайт ГДЗ)
 BASE_URL = os.getenv("GDZ_BASE_URL", "https://gdz.ru").rstrip("/")
 HEADERS = {
     "User-Agent": (
@@ -59,7 +62,6 @@ HEADERS = {
 
 SCRAPE_SEMAPHORE = asyncio.Semaphore(3)
 
-# Приоритетные авторы учебников (Макарычев, Миндюк и остальные популярные)
 PRIORITY_AUTHORS = (
     "макарычев",
     "миндюк",
@@ -238,6 +240,12 @@ async def search_books(
     return books[:20]
 
 
+def _canonical_img_key(url: str) -> str:
+    base = url.split("?", 1)[0].lower()
+    base = re.sub(r"[-_](small|thumb|mini|preview|crop|\d+x\d+)(?=\.)", "", base)
+    return base
+
+
 async def parse_task_solution(
     session: aiohttp.ClientSession, book_url: str, task_number: str
 ) -> tuple[Optional[str], list[str]]:
@@ -272,10 +280,7 @@ async def parse_task_solution(
         return book_url, []
 
     task_soup = BeautifulSoup(task_html, "lxml")
-    images: list[str] = []
-    seen_imgs = set()
 
-    # Ищем картинки только внутри контейнера с решением (и отсеиваем обложки/эмодзи/логотипы)
     containers = task_soup.select(
         ".task-img-container, .solution-img, .exercise-img, .task-solution, "
         ".sp-body, .entry-content, article, main"
@@ -287,6 +292,8 @@ async def parse_task_solution(
         img_nodes = task_soup.select("img")
 
     candidates: list[tuple[int, str]] = []
+    seen_keys = set()
+
     for img in img_nodes:
         raw_src = (
             img.get("data-src")
@@ -300,7 +307,6 @@ async def parse_task_solution(
         full_src = urljoin(BASE_URL, raw_src)
         lower_src = full_src.lower()
 
-        # Жёсткий чёрный список: обложки, эмодзи, реакции, логотипы, соцсети, реклама
         if any(
             bad in lower_src
             for bad in (
@@ -315,7 +321,6 @@ async def parse_task_solution(
         if not any(ext in lower_src for ext in (".png", ".jpg", ".jpeg", ".webp")):
             continue
 
-        # Проверяем размеры из атрибутов, если они есть
         def _to_int(val: Optional[str]) -> int:
             if not val:
                 return 0
@@ -326,7 +331,7 @@ async def parse_task_solution(
         h = _to_int(img.get("height") or img.get("data-height"))
         if (w and w < 220) or (h and h < 120):
             continue
-        # Обложки книг обычно портретные/квадратные мелкие или в блоках с book/cover
+
         cls_and_alt = " ".join(
             [
                 " ".join(img.get("class") or []),
@@ -334,7 +339,10 @@ async def parse_task_solution(
                 " ".join((img.parent.get("class") or []) if img.parent else []),
             ]
         ).lower()
-        if any(bad in cls_and_alt for bad in ("cover", "emoji", "reaction", "rating", "logo", "header", "footer")):
+        if any(
+            bad in cls_and_alt
+            for bad in ("cover", "emoji", "reaction", "rating", "logo", "header", "footer")
+        ):
             continue
 
         score = 0
@@ -342,14 +350,75 @@ async def parse_task_solution(
             score += 3
         if w >= 400 or h >= 250:
             score += 2
-        if full_src not in seen_imgs:
-            seen_imgs.add(full_src)
-            candidates.append((score, full_src))
+
+        key = _canonical_img_key(full_src)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        candidates.append((score, full_src))
 
     candidates.sort(key=lambda x: x[0], reverse=True)
-    images = [u for _, u in candidates[:3]]
+    images = [u for _, u in candidates[: max(1, MAX_IMAGES)]]
 
     return task_url, images
+
+
+async def capture_solution_playwright(task_url: str) -> Optional[BufferedInputFile]:
+    """Опциональный рендер блока решения через Playwright без посторонних элементов."""
+    if not PLAYWRIGHT_CLEAN:
+        return None
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        return None
+
+    try:
+        async with SCRAPE_SEMAPHORE:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                page = await browser.new_page(viewport={"width": 1280, "height": 900})
+                await page.goto(task_url, wait_until="domcontentloaded", timeout=REQUEST_TIMEOUT * 1000)
+                await page.add_style_tag(
+                    content="""
+                    header, footer, nav, aside, .ads, .banner, .reactions, .rating,
+                    [class*="watermark"], [class*="water-mark"], [id*="watermark"] {
+                        display: none !important;
+                    }
+                    """
+                )
+                locator = page.locator(
+                    ".task-img-container, .solution-img, .exercise-img, .task-solution, article, main"
+                ).first
+                if await locator.count() > 0:
+                    shot = await locator.screenshot(type="png")
+                else:
+                    shot = await page.screenshot(type="png", full_page=False)
+                await browser.close()
+        digest = hashlib.md5(shot).hexdigest()[:8]
+        return BufferedInputFile(shot, filename=f"{digest}_solution.png")
+    except Exception as exc:
+        logger.warning("Playwright скрин не удался для %s: %s", task_url, exc)
+        return None
+
+
+async def download_image_raw(
+    session: aiohttp.ClientSession, img_url: str, referer: str
+) -> Optional[BufferedInputFile]:
+    try:
+        headers = {**HEADERS, "Referer": referer}
+        async with SCRAPE_SEMAPHORE:
+            async with session.get(img_url, headers=headers, timeout=REQUEST_TIMEOUT) as resp:
+                if resp.status != 200:
+                    return None
+                raw = await resp.read()
+        if len(raw) < 1500:
+            return None
+        ext = ".png" if ".png" in img_url.lower() else ".jpg"
+        digest = hashlib.md5(raw).hexdigest()[:8]
+        return BufferedInputFile(raw, filename=f"{digest}_solution{ext}")
+    except Exception as exc:
+        logger.warning("Ошибка загрузки картинки %s: %s", img_url, exc)
+        return None
 
 
 # ----------------------------- KEYBOARDS ----------------------------- #
@@ -594,19 +663,35 @@ async def process_task_number(
         f"Ссылка: {result_url}"
     )
 
-    if images:
+    photo_file = await capture_solution_playwright(result_url)
+    if photo_file:
         await status_msg.delete()
-        for i, img_url in enumerate(images):
-            try:
-                await message.answer_photo(
-                    photo=img_url,
-                    caption=caption if i == 0 else None,
-                )
-            except Exception as exc:
-                logger.warning("Не удалось отправить фото %s: %s", img_url, exc)
-                if i == 0:
-                    await message.answer(f"{caption}\nКартинка: {img_url}")
-    else:
+        await message.answer_photo(photo=photo_file, caption=caption)
+        await message.answer("Можешь написать следующий номер задания или нажать /start для смены учебника.")
+        return
+
+    sent_any = False
+    seen_hashes = set()
+    for img_url in images[: max(1, MAX_IMAGES)]:
+        raw_photo = await download_image_raw(http_session, img_url, referer=result_url)
+        if not raw_photo:
+            continue
+        file_hash = hashlib.md5(raw_photo.data).hexdigest()
+        if file_hash in seen_hashes:
+            continue
+        seen_hashes.add(file_hash)
+        try:
+            if not sent_any:
+                await status_msg.delete()
+            await message.answer_photo(
+                photo=raw_photo,
+                caption=caption if not sent_any else None,
+            )
+            sent_any = True
+        except Exception as exc:
+            logger.warning("Не удалось отправить фото %s: %s", img_url, exc)
+
+    if not sent_any:
         await status_msg.edit_text(
             f"{caption}\n\nПрямые изображения не найдены — открой ссылку выше."
         )
