@@ -347,28 +347,40 @@ async def parse_task_solution(
     page_clean = (page_number or "").strip().lower()
     task_url: Optional[str] = None
 
-    # Для английского (Spotlight): сначала ищем ссылку по странице (page-XX / str-XX), затем по номеру упражнения
+    # Для английского (Spotlight): ищем ТОЛЬКО по странице (page_clean), не даём task_clean ("2") перехватить ссылку
     if page_clean:
         page_candidates: list[tuple[int, str]] = []
         for a in soup.select("a[href]"):
-            text = a.get_text(" ", strip=True).lower()
-            href = a.get("href", "").lower()
-            full_href = urljoin(BASE_URL, a.get("href", ""))
-            if re.search(rf"(page|str|p)[-_]?{re.escape(page_clean)}(/|$|-)", href) or (
-                f"стр. {page_clean}" in text or f"page {page_clean}" in text
-            ):
-                score = 1
+            raw_href = a.get("href", "")
+            href = raw_href.lower()
+            full_href = urljoin(BASE_URL, raw_href)
+            if book_url.rstrip("/") not in full_href and "page" not in href and "str" not in href:
+                continue
+            text = " ".join(a.get_text(" ", strip=True).lower().split())
+
+            score = 0
+            if re.search(rf"(?:page|str|p|s)[-_]?{re.escape(page_clean)}(?:/|$|-|_)", href):
+                score += 10
+            if re.fullmatch(rf"(?:стр\.?|page|p)?\s*{re.escape(page_clean)}", text):
+                score += 8
+            if f"стр. {page_clean}" in text or f"страница {page_clean}" in text or f"page {page_clean}" in text:
+                score += 6
+
+            if score > 0:
                 if task_clean and re.search(
-                    rf"(^|[-_/])(ex|task|nomer|u)?{re.escape(task_clean)}([-_/]|$)",
+                    rf"(?:ex|task|nomer|u|n)[-_]?{re.escape(task_clean)}(?:/|$|-|_)",
                     href,
                 ):
-                    score += 3
+                    score += 4
                 page_candidates.append((score, full_href))
+
         if page_candidates:
             page_candidates.sort(key=lambda x: x[0], reverse=True)
             task_url = page_candidates[0][1]
+        else:
+            task_url = urljoin(book_url.rstrip("/") + "/", f"page-{quote(page_clean)}/")
 
-    # Обычный поиск по номеру задания
+    # Обычный поиск по номеру задания (только когда страница не задана)
     if not task_url:
         for a in soup.select("a[href]"):
             text = a.get_text(strip=True).lower()
@@ -381,16 +393,14 @@ async def parse_task_solution(
                     or "task" in href
                     or "nomer" in href
                     or "zadanie" in href
-                    or "page" in href
                 ):
                     task_url = urljoin(BASE_URL, href)
                     break
 
     if not task_url:
-        if page_clean:
-            task_url = urljoin(book_url.rstrip("/") + "/", f"page-{quote(page_clean)}/")
-        else:
-            task_url = urljoin(book_url.rstrip("/") + "/", f"{quote(task_clean)}-task/")
+        task_url = urljoin(book_url.rstrip("/") + "/", f"{quote(task_clean)}-task/")
+
+    logger.info("Выбран URL решения: %s (page=%s, task=%s)", task_url, page_clean, task_clean)
 
     task_html = await fetch_html(session, task_url)
     if not task_html:
