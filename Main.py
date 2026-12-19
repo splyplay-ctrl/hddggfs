@@ -62,29 +62,23 @@ HEADERS = {
 
 SCRAPE_SEMAPHORE = asyncio.Semaphore(3)
 
-PRIORITY_AUTHORS = (
+# Приоритет по предметам:
+# - для алгебры первыми идут Макарычев / Миндюк
+# - для английского первым идёт Spotlight
+PRIORITY_BY_SUBJECT = {
+    "algebra": ("макарычев", "миндюк", "нешков", "суворова", "мерзляк", "алимов", "мордкович"),
+    "english": ("spotlight", "ваулина", "дули", "биболетова", "афанасьева", "rainbow", "starlight"),
+}
+
+DEFAULT_PRIORITY_AUTHORS = (
     "макарычев",
     "миндюк",
-    "нешков",
-    "суворова",
+    "spotlight",
     "мерзляк",
-    "полонский",
     "виленкин",
-    "жохов",
-    "дорофеев",
-    "шарыгин",
-    "алимов",
-    "мордкович",
     "атанасян",
-    "бутузов",
-    "погорелов",
     "ладыженская",
-    "тростенцова",
-    "баранов",
-    "разумовская",
     "перышкин",
-    "габриелян",
-    "рудзитис",
 )
 
 
@@ -93,7 +87,8 @@ class GDZState(StatesGroup):
     choosing_class = State()
     choosing_subject = State()
     entering_book = State()
-    entering_task = State()
+    entering_page = State()   # для английского (Spotlight): страница / упражнение
+    entering_task = State()   # для остальных предметов: номер задания
 
 
 # ----------------------------- DB / CACHE ----------------------------- #
@@ -186,15 +181,25 @@ async def fetch_html(session: aiohttp.ClientSession, url: str) -> Optional[str]:
         return None
 
 
-def _book_sort_key(item: tuple[str, str]) -> tuple[int, str]:
+def _book_sort_key(item: tuple[str, str], subject_slug: str) -> tuple[int, str]:
     title_lower = item[0].lower()
     url_lower = item[1].lower()
-    if "makarychev" in url_lower or "mindyuk" in url_lower:
-        return (-1, title_lower)
-    for idx, author in enumerate(PRIORITY_AUTHORS):
-        if author in title_lower or author in url_lower:
+    haystack = f"{title_lower} {url_lower}"
+
+    if subject_slug == "algebra":
+        if "макарычев" in haystack or "makarychev" in haystack:
+            return (-2, title_lower)
+        if "миндюк" in haystack or "mindyuk" in haystack:
+            return (-1, title_lower)
+    elif subject_slug == "english":
+        if "spotlight" in haystack or "спотлайт" in haystack:
+            return (-2, title_lower)
+
+    authors = PRIORITY_BY_SUBJECT.get(subject_slug, DEFAULT_PRIORITY_AUTHORS)
+    for idx, author in enumerate(authors):
+        if author in haystack:
             return (idx, title_lower)
-    return (len(PRIORITY_AUTHORS), title_lower)
+    return (len(authors), title_lower)
 
 
 async def search_books(
@@ -236,7 +241,7 @@ async def search_books(
         if filtered:
             books = filtered
 
-    books.sort(key=_book_sort_key)
+    books.sort(key=lambda it: _book_sort_key(it, subject_slug))
     return books[:20]
 
 
@@ -246,42 +251,8 @@ def _canonical_img_key(url: str) -> str:
     return base
 
 
-async def parse_task_solution(
-    session: aiohttp.ClientSession, book_url: str, task_number: str
-) -> tuple[Optional[str], list[str]]:
-    book_html = await fetch_html(session, book_url)
-    if not book_html:
-        return None, []
-
-    soup = BeautifulSoup(book_html, "lxml")
-    task_clean = task_number.strip().lower()
-    task_url: Optional[str] = None
-
-    for a in soup.select("a[href]"):
-        text = a.get_text(strip=True).lower()
-        href = a.get("href", "")
-        if text == task_clean or re.search(
-            rf"(^|[-_/]){re.escape(task_clean)}([-_/]|$)", href.lower()
-        ):
-            if (
-                book_url.rstrip("/") in urljoin(BASE_URL, href)
-                or "task" in href
-                or "nomer" in href
-                or "zadanie" in href
-            ):
-                task_url = urljoin(BASE_URL, href)
-                break
-
-    if not task_url:
-        task_url = urljoin(book_url.rstrip("/") + "/", f"{quote(task_clean)}-task/")
-
-    task_html = await fetch_html(session, task_url)
-    if not task_html:
-        return book_url, []
-
-    task_soup = BeautifulSoup(task_html, "lxml")
-
-    containers = task_soup.select(
+def _extract_images_from_soup(soup: BeautifulSoup) -> list[str]:
+    containers = soup.select(
         ".task-img-container, .solution-img, .exercise-img, .task-solution, "
         ".sp-body, .entry-content, article, main"
     )
@@ -289,7 +260,7 @@ async def parse_task_solution(
     for c in containers:
         img_nodes.extend(c.select("img"))
     if not img_nodes:
-        img_nodes = task_soup.select("img")
+        img_nodes = soup.select("img")
 
     candidates: list[tuple[int, str]] = []
     seen_keys = set()
@@ -346,7 +317,7 @@ async def parse_task_solution(
             continue
 
         score = 0
-        if any(good in lower_src for good in ("task", "nomer", "zadanie", "resheb", "otvet", "upload", "img")):
+        if any(good in lower_src for good in ("task", "nomer", "zadanie", "resheb", "otvet", "upload", "img", "page")):
             score += 3
         if w >= 400 or h >= 250:
             score += 2
@@ -358,13 +329,79 @@ async def parse_task_solution(
         candidates.append((score, full_src))
 
     candidates.sort(key=lambda x: x[0], reverse=True)
-    images = [u for _, u in candidates[: max(1, MAX_IMAGES)]]
+    return [u for _, u in candidates[: max(1, MAX_IMAGES)]]
 
+
+async def parse_task_solution(
+    session: aiohttp.ClientSession,
+    book_url: str,
+    task_number: str,
+    page_number: Optional[str] = None,
+) -> tuple[Optional[str], list[str]]:
+    book_html = await fetch_html(session, book_url)
+    if not book_html:
+        return None, []
+
+    soup = BeautifulSoup(book_html, "lxml")
+    task_clean = task_number.strip().lower()
+    page_clean = (page_number or "").strip().lower()
+    task_url: Optional[str] = None
+
+    # Для английского (Spotlight): сначала ищем ссылку по странице (page-XX / str-XX), затем по номеру упражнения
+    if page_clean:
+        page_candidates: list[tuple[int, str]] = []
+        for a in soup.select("a[href]"):
+            text = a.get_text(" ", strip=True).lower()
+            href = a.get("href", "").lower()
+            full_href = urljoin(BASE_URL, a.get("href", ""))
+            if re.search(rf"(page|str|p)[-_]?{re.escape(page_clean)}(/|$|-)", href) or (
+                f"стр. {page_clean}" in text or f"page {page_clean}" in text
+            ):
+                score = 1
+                if task_clean and re.search(
+                    rf"(^|[-_/])(ex|task|nomer|u)?{re.escape(task_clean)}([-_/]|$)",
+                    href,
+                ):
+                    score += 3
+                page_candidates.append((score, full_href))
+        if page_candidates:
+            page_candidates.sort(key=lambda x: x[0], reverse=True)
+            task_url = page_candidates[0][1]
+
+    # Обычный поиск по номеру задания
+    if not task_url:
+        for a in soup.select("a[href]"):
+            text = a.get_text(strip=True).lower()
+            href = a.get("href", "")
+            if text == task_clean or re.search(
+                rf"(^|[-_/]){re.escape(task_clean)}([-_/]|$)", href.lower()
+            ):
+                if (
+                    book_url.rstrip("/") in urljoin(BASE_URL, href)
+                    or "task" in href
+                    or "nomer" in href
+                    or "zadanie" in href
+                    or "page" in href
+                ):
+                    task_url = urljoin(BASE_URL, href)
+                    break
+
+    if not task_url:
+        if page_clean:
+            task_url = urljoin(book_url.rstrip("/") + "/", f"page-{quote(page_clean)}/")
+        else:
+            task_url = urljoin(book_url.rstrip("/") + "/", f"{quote(task_clean)}-task/")
+
+    task_html = await fetch_html(session, task_url)
+    if not task_html:
+        return book_url, []
+
+    task_soup = BeautifulSoup(task_html, "lxml")
+    images = _extract_images_from_soup(task_soup)
     return task_url, images
 
 
 async def capture_solution_playwright(task_url: str) -> Optional[BufferedInputFile]:
-    """Опциональный рендер блока решения через Playwright без посторонних элементов."""
     if not PLAYWRIGHT_CLEAN:
         return None
     try:
@@ -541,18 +578,26 @@ async def select_subject(
 
     if not books:
         await state.set_state(GDZState.entering_book)
+        hint = "Spotlight" if subject_slug == "english" else "Макарычев"
         await call.message.edit_text(
             "Не удалось автоматически получить список учебников.\n\n"
-            "Напиши фамилию автора (например: <code>Макарычев</code>) "
+            f"Напиши автора (например: <code>{hint}</code>) "
             f"или отправь прямую ссылку с <b>{BASE_URL}</b>."
         )
         await call.answer()
         return
 
     await state.set_state(GDZState.entering_book)
+    if subject_slug == "algebra":
+        priority_note = "сначала Макарычев и Миндюк"
+    elif subject_slug == "english":
+        priority_note = "сначала Spotlight"
+    else:
+        priority_note = "топ-авторы"
+
     await call.message.edit_text(
-        f"Найдено учебников для <b>{grade} класса</b> (сначала Макарычев/Миндюк и топ-авторы).\n"
-        "Выбери кнопкой, напиши фамилию автора или пришли ссылку:",
+        f"Учебники для <b>{grade} класса</b> ({priority_note}).\n"
+        "Выбери кнопкой, напиши автора или пришли ссылку:",
         reply_markup=books_kb(books, page=0),
     )
     await call.answer()
@@ -580,16 +625,26 @@ async def select_book_button(call: CallbackQuery, state: FSMContext) -> None:
     idx = int(call.data.split(":", 1)[1])
     data = await state.get_data()
     books = data.get("books", [])
+    subject_slug = str(data.get("subject", ""))
     if idx < 0 or idx >= len(books):
         await call.answer("Учебник не найден", show_alert=True)
         return
 
     title, book_url = books[idx]
-    await state.update_data(book_url=book_url, book_title=title)
-    await state.set_state(GDZState.entering_task)
-    await call.message.edit_text(
-        f"Выбран учебник: <b>{title}</b>\n\nТеперь напиши номер задания (например: <code>42</code> или <code>15</code>):"
-    )
+    await state.update_data(book_url=book_url, book_title=title, english_page=None)
+
+    if subject_slug == "english":
+        await state.set_state(GDZState.entering_page)
+        await call.message.edit_text(
+            f"Выбран учебник: <b>{title}</b>\n\n"
+            "В Spotlight нумерация сбрасывается на каждой странице (1–10).\n"
+            "Напиши <b>страницу и номер</b> (например: <code>42 3</code>) или просто <b>страницу</b>:"
+        )
+    else:
+        await state.set_state(GDZState.entering_task)
+        await call.message.edit_text(
+            f"Выбран учебник: <b>{title}</b>\n\nТеперь напиши номер задания (например: <code>42</code> или <code>15</code>):"
+        )
     await call.answer()
 
 
@@ -598,20 +653,27 @@ async def select_book_url_or_author(
     message: Message, state: FSMContext, http_session: aiohttp.ClientSession
 ) -> None:
     text = (message.text or "").strip()
+    data = await state.get_data()
+    subject_slug = str(data.get("subject", ""))
+
     if text.startswith(("http://", "https://")):
-        await state.update_data(book_url=text, book_title=text)
-        await state.set_state(GDZState.entering_task)
-        await message.answer("Ссылка принята. Теперь напиши номер задания:")
+        await state.update_data(book_url=text, book_title=text, english_page=None)
+        if subject_slug == "english":
+            await state.set_state(GDZState.entering_page)
+            await message.answer(
+                "Ссылка принята. Напиши <b>страницу и номер</b> (например: <code>42 3</code>) или просто <b>страницу</b>:"
+            )
+        else:
+            await state.set_state(GDZState.entering_task)
+            await message.answer("Ссылка принята. Теперь напиши номер задания:")
         return
 
-    data = await state.get_data()
     grade = str(data.get("grade", ""))
-    subject = str(data.get("subject", ""))
-    if not grade or not subject:
+    if not grade or not subject_slug:
         await message.answer("Сессия устарела. Нажми /start")
         return
 
-    books = await search_books(http_session, grade, subject, author_query=text)
+    books = await search_books(http_session, grade, subject_slug, author_query=text)
     if not books:
         await message.answer(
             "По этому автору ничего не нашлось. Попробуй другую фамилию или пришли прямую ссылку на учебник."
@@ -625,30 +687,31 @@ async def select_book_url_or_author(
     )
 
 
-@router.message(GDZState.entering_task)
-async def process_task_number(
-    message: Message, state: FSMContext, http_session: aiohttp.ClientSession
+async def _send_solution(
+    message: Message,
+    state: FSMContext,
+    http_session: aiohttp.ClientSession,
+    task_number: str,
+    page_number: Optional[str] = None,
 ) -> None:
-    task_number = (message.text or "").strip()
-    if not task_number or len(task_number) > 30:
-        await message.answer("Введи корректный номер задания.")
-        return
-
     data = await state.get_data()
     grade = str(data.get("grade", ""))
     subject = str(data.get("subject", ""))
     book_url = str(data.get("book_url", ""))
 
+    cache_key = f"p{page_number}:t{task_number}" if page_number else task_number
     status_msg = await message.answer("Ищу решение...")
 
-    cached = await get_cached_task(grade, subject, book_url, task_number)
+    cached = await get_cached_task(grade, subject, book_url, cache_key)
     if cached:
         result_url, images = cached
         source_label = "из кэша"
     else:
-        result_url, images = await parse_task_solution(http_session, book_url, task_number)
+        result_url, images = await parse_task_solution(
+            http_session, book_url, task_number, page_number=page_number
+        )
         if result_url:
-            await save_cached_task(grade, subject, book_url, task_number, result_url, images)
+            await save_cached_task(grade, subject, book_url, cache_key, result_url, images)
         source_label = "с сайта"
 
     if not result_url:
@@ -658,8 +721,13 @@ async def process_task_number(
         )
         return
 
+    title_part = (
+        f"Стр. {page_number}, упр. №{task_number}"
+        if page_number and task_number
+        else (f"Стр. {page_number}" if page_number else f"Задание №{task_number}")
+    )
     caption = (
-        f"<b>Задание №{task_number}</b> ({source_label})\n"
+        f"<b>{title_part}</b> ({source_label})\n"
         f"Ссылка: {result_url}"
     )
 
@@ -667,7 +735,7 @@ async def process_task_number(
     if photo_file:
         await status_msg.delete()
         await message.answer_photo(photo=photo_file, caption=caption)
-        await message.answer("Можешь написать следующий номер задания или нажать /start для смены учебника.")
+        await message.answer("Можешь написать следующий запрос или нажать /start для смены учебника.")
         return
 
     sent_any = False
@@ -696,7 +764,40 @@ async def process_task_number(
             f"{caption}\n\nПрямые изображения не найдены — открой ссылку выше."
         )
 
-    await message.answer("Можешь написать следующий номер задания или нажать /start для смены учебника.")
+    await message.answer("Можешь написать следующий запрос или нажать /start для смены учебника.")
+
+
+@router.message(GDZState.entering_page)
+async def process_english_page_and_task(
+    message: Message, state: FSMContext, http_session: aiohttp.ClientSession
+) -> None:
+    raw = (message.text or "").strip().lower()
+    if not raw or len(raw) > 40:
+        await message.answer("Напиши страницу и номер, например: <code>42 3</code>")
+        return
+
+    # Поддерживаем форматы: "42 3", "стр 42 упр 3", "42", "p42 ex3"
+    nums = re.findall(r"\d+", raw)
+    if not nums:
+        await message.answer("Не нашёл номер страницы. Пример: <code>42 3</code>")
+        return
+
+    page_number = nums[0]
+    task_number = nums[1] if len(nums) > 1 else ""
+    await state.update_data(english_page=page_number)
+    await _send_solution(message, state, http_session, task_number=task_number, page_number=page_number)
+
+
+@router.message(GDZState.entering_task)
+async def process_task_number(
+    message: Message, state: FSMContext, http_session: aiohttp.ClientSession
+) -> None:
+    task_number = (message.text or "").strip()
+    if not task_number or len(task_number) > 30:
+        await message.answer("Введи корректный номер задания.")
+        return
+
+    await _send_solution(message, state, http_session, task_number=task_number, page_number=None)
 
 
 # ----------------------------- ENTRYPOINT ----------------------------- #
