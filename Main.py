@@ -246,25 +246,41 @@ async def fetch_html(session: aiohttp.ClientSession, url: str) -> Optional[str]:
         return None
 
 
-def _book_sort_key(item: tuple[str, str], subject_slug: str) -> tuple[int, str]:
+def _year_penalty(haystack: str) -> int:
+    # Предпочитаем 2024–2026, штрафуем 2022 и более старые издания
+    years = [int(y) for y in re.findall(r"\b(201\d|202\d)\b", haystack)]
+    if not years:
+        return 0
+    best_year = max(years)
+    if best_year >= 2024:
+        return -5
+    if best_year == 2023:
+        return -1
+    if best_year <= 2022:
+        return 12
+    return 0
+
+
+def _book_sort_key(item: tuple[str, str], subject_slug: str) -> tuple[int, int, str]:
     title_lower = item[0].lower()
     url_lower = item[1].lower()
     haystack = f"{title_lower} {url_lower}"
+    year_pen = _year_penalty(haystack)
 
     if subject_slug == "algebra":
         if "макарычев" in haystack or "makarychev" in haystack:
-            return (-2, title_lower)
+            return (-20 + year_pen, 0, title_lower)
         if "миндюк" in haystack or "mindyuk" in haystack:
-            return (-1, title_lower)
+            return (-15 + year_pen, 0, title_lower)
     elif subject_slug == "english":
         if "spotlight" in haystack or "спотлайт" in haystack:
-            return (-2, title_lower)
+            return (-20 + year_pen, 0, title_lower)
 
     authors = PRIORITY_BY_SUBJECT.get(subject_slug, DEFAULT_PRIORITY_AUTHORS)
     for idx, author in enumerate(authors):
         if author in haystack:
-            return (idx, title_lower)
-    return (len(authors), title_lower)
+            return (idx * 2 + year_pen, idx, title_lower)
+    return (len(authors) * 2 + year_pen, len(authors), title_lower)
 
 
 async def search_books(
@@ -307,6 +323,14 @@ async def search_books(
             books = filtered
 
     books.sort(key=lambda it: _book_sort_key(it, subject_slug))
+    fresh_books = [
+        b for b in books
+        if not re.search(r"\b(201\d|202[0-2])\b", f"{b[0].lower()} {b[1].lower()}")
+        or re.search(r"\b(202[4-9])\b", f"{b[0].lower()} {b[1].lower()}")
+    ]
+    # Если свежих достаточно, не примешиваем 2022 в топ; иначе оставляем как запасной вариант
+    if len(fresh_books) >= 5:
+        return fresh_books[:20]
     return books[:20]
 
 
@@ -442,6 +466,8 @@ def _extract_images_from_soup(
                 "photo", "camera", "qr",
             )
         ):
+            continue
+        if re.search(r"[-_/]202[0-2](?:[-_/]|$)", lower_src) and "2024" not in lower_src:
             continue
 
         if not any(ext in lower_src for ext in (".png", ".jpg", ".jpeg", ".webp")):
@@ -678,6 +704,16 @@ def _extract_summary_text(html: str) -> str:
     return "\n".join(blocks).strip()
 
 
+def _is_bakulin_chapter_url(url: str) -> bool:
+    path = url.replace(BAKULIN_URL, "").strip("/").lower()
+    if not path:
+        return False
+    # Отсекаем архивные/каталожные страницы вида /7-klass/geografiya/
+    if re.fullmatch(r"\d+-klass/[a-z0-9_-]+", path):
+        return False
+    return ("kratk" in path or "pereskaz" in path or "prt-" in path or "par" in path or len(path.split("/")) >= 3)
+
+
 async def parse_bakulin_summary_from_book(
     session: aiohttp.ClientSession,
     book_url: str,
@@ -686,13 +722,18 @@ async def parse_bakulin_summary_from_book(
     paragraph: str,
 ) -> tuple[Optional[str], str]:
     """
-    Ищет параграф внутри выбранного учебника на gdzbakulin.ru.
-    Если на странице учебника нет прямой ссылки — делает уточнённый поиск по сайту.
+    Ищет конкретную страницу пересказа параграфа на gdzbakulin.ru:
+    1) внутри выбранного учебника;
+    2) через поиск по /kratkie-soderzhaniya/ и /prt-{num}-;
+    3) никогда не возвращает каталог /7-klass/geografiya/ как готовый пересказ.
     """
     par_clean = re.findall(r"\d+", paragraph)
     par_num = par_clean[0] if par_clean else paragraph.strip()
+    keywords = SUMMARY_SUBJECT_SLUGS.get(subject_slug, (subject_slug,))
+    subject_ru = keywords[1] if len(keywords) > 1 else subject_slug
 
-    if book_url and BAKULIN_URL in book_url:
+    # 1. Пробуем найти ссылку на параграф внутри выбранного учебника
+    if book_url and BAKULIN_URL in book_url and _is_bakulin_chapter_url(book_url):
         book_html = await fetch_html(session, book_url)
         if book_html:
             soup = BeautifulSoup(book_html, "lxml")
@@ -702,16 +743,18 @@ async def parse_bakulin_summary_from_book(
                 full_href = urljoin(BAKULIN_URL, raw_href)
                 if BAKULIN_URL not in full_href or full_href.rstrip("/") == book_url.rstrip("/"):
                     continue
+                if not _is_bakulin_chapter_url(full_href):
+                    continue
                 href_l = full_href.lower()
                 text_l = " ".join(a.get_text(" ", strip=True).lower().split())
 
                 score = 0
+                if re.search(rf"(?:prt|par|paragraf|p)[-_]{re.escape(par_num)}(?:[-_/]|$)", href_l):
+                    score += 14
                 if re.search(rf"(?:§|параграф|пар\.?)\s*{re.escape(par_num)}(?:\D|$)", text_l):
                     score += 12
-                if re.search(rf"(?:par|paragraf|p)[-_]?{re.escape(par_num)}(?:/|$|-|_)", href_l):
-                    score += 10
-                if re.fullmatch(rf"{re.escape(par_num)}", text_l):
-                    score += 5
+                if re.search(rf"\b{re.escape(par_num)}\s*[-–.]", text_l):
+                    score += 6
                 if score > 0:
                     par_candidates.append((score, full_href))
 
@@ -720,41 +763,53 @@ async def parse_bakulin_summary_from_book(
                 best_url = par_candidates[0][1]
                 page_html = await fetch_html(session, best_url)
                 if page_html:
-                    return best_url, _extract_summary_text(page_html)
+                    txt = _extract_summary_text(page_html)
+                    if txt:
+                        return best_url, txt
 
-    # Запасной поиск по сайту
-    keywords = SUMMARY_SUBJECT_SLUGS.get(subject_slug, (subject_slug,))
-    subject_ru = keywords[1] if len(keywords) > 1 else subject_slug
-    search_query = f"{subject_ru} {grade} класс параграф {par_num} краткий пересказ"
-    search_url = f"{BAKULIN_URL}/?s={quote(search_query)}"
-    html = await fetch_html(session, search_url)
-    if not html:
-        return search_url, ""
-
-    soup = BeautifulSoup(html, "lxml")
+    # 2. Целевой поиск по сайту именно краткого содержания параграфа
+    queries = [
+        f"kratkiy-pereskaz {subject_ru} {grade} класс {par_num}",
+        f"{subject_ru} {grade} класс краткое содержание параграф {par_num}",
+    ]
     candidates: list[tuple[int, str]] = []
     seen = set()
-    for a in soup.select("a[href]"):
-        raw_href = a.get("href", "")
-        full_href = urljoin(BAKULIN_URL, raw_href)
-        if BAKULIN_URL not in full_href or full_href in seen:
+    last_search_url = ""
+
+    for q in queries:
+        search_url = f"{BAKULIN_URL}/?s={quote(q)}"
+        last_search_url = search_url
+        html = await fetch_html(session, search_url)
+        if not html:
             continue
-        if any(bad in full_href.lower() for bad in ("?s=", "#", "/tag/", "/author/", "/page/")):
-            continue
-        seen.add(full_href)
-        haystack = f"{a.get_text(' ', strip=True).lower()} {full_href.lower()}"
-        score = 0
-        if any(kw in haystack for kw in keywords):
-            score += 4
-        if re.search(rf"(?:^|\D){re.escape(grade)}(?:\D|$)", haystack):
-            score += 3
-        if re.search(rf"(?:параграф|§|par|p)?\s*[-_]?\s*{re.escape(par_num)}(?:\D|$)", haystack):
-            score += 5
-        if score >= 4:
-            candidates.append((score, full_href))
+        soup = BeautifulSoup(html, "lxml")
+        for a in soup.select("a[href]"):
+            raw_href = a.get("href", "")
+            full_href = urljoin(BAKULIN_URL, raw_href)
+            if BAKULIN_URL not in full_href or full_href in seen:
+                continue
+            if any(bad in full_href.lower() for bad in ("?s=", "#", "/tag/", "/author/", "/page/")):
+                continue
+            if not _is_bakulin_chapter_url(full_href):
+                continue
+            seen.add(full_href)
+            haystack = f"{a.get_text(' ', strip=True).lower()} {full_href.lower()}"
+            score = 0
+            if any(kw in haystack for kw in keywords):
+                score += 4
+            if re.search(rf"(?:^|\D){re.escape(grade)}(?:\D|$)", haystack):
+                score += 3
+            if "kratk" in haystack or "pereskaz" in haystack:
+                score += 4
+            if re.search(rf"(?:prt|par|paragraf|параграф|§)[-_\s]*{re.escape(par_num)}(?:\D|$)", haystack):
+                score += 8
+            if score >= 8:
+                candidates.append((score, full_href))
+        if candidates:
+            break
 
     if not candidates:
-        return search_url, ""
+        return last_search_url or f"{BAKULIN_URL}/?s={quote(f'{subject_ru} {grade} {par_num}')}", ""
 
     candidates.sort(key=lambda x: x[0], reverse=True)
     best_url = candidates[0][1]
@@ -849,14 +904,15 @@ def subjects_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def mode_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="📘 Упражнения и ответы (ГДЗ)", callback_data="mode:gdz")],
-            [InlineKeyboardButton(text="📝 Краткий пересказ § (gdzbakulin)", callback_data="mode:summary")],
-            [InlineKeyboardButton(text="⬅️ Назад к предметам", callback_data="back:subjects")],
-        ]
-    )
+def mode_kb(subject_slug: str = "") -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="📘 Упражнения и ответы (ГДЗ)", callback_data="mode:gdz")],
+        [InlineKeyboardButton(text="📝 Краткий пересказ § (gdzbakulin)", callback_data="mode:summary")],
+    ]
+    if subject_slug == "geografiya":
+        rows.append([InlineKeyboardButton(text="🗺 Контурные карты (ГДЗ)", callback_data="mode:maps")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад к предметам", callback_data="back:subjects")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def lookup_type_kb() -> InlineKeyboardMarkup:
@@ -974,6 +1030,12 @@ async def _load_books_for_subject(
 
     if mode == "summary":
         books = await search_bakulin_books(http_session, grade, subject_slug)
+    elif mode == "maps":
+        all_geo = await search_books(http_session, grade, "geografiya")
+        books = [
+            b for b in all_geo
+            if any(k in f"{b[0].lower()} {b[1].lower()}" for k in ("контурн", "карт", "atlas", "атлас"))
+        ] or all_geo
     else:
         books = await search_books(http_session, grade, subject_slug)
 
@@ -988,7 +1050,9 @@ async def _load_books_for_subject(
         )
         return
 
-    if mode == "summary":
+    if mode == "maps":
+        header = f"Контурные карты для <b>{grade} класса</b> (приоритет 2024+):"
+    elif mode == "summary":
         header = f"Выбери учебник для <b>краткого пересказа</b> ({grade} класс, gdzbakulin.ru):"
     elif subject_slug == "algebra":
         header = f"Учебники для <b>{grade} класса</b> (сначала Макарычев и Миндюк):"
@@ -1021,7 +1085,7 @@ async def select_subject(
         await state.set_state(GDZState.choosing_mode)
         await call.message.edit_text(
             f"Класс: <b>{grade}</b>\nЧто тебе нужно по этому предмету?",
-            reply_markup=mode_kb(),
+            reply_markup=mode_kb(subject_slug),
         )
         await call.answer()
         return
@@ -1189,7 +1253,7 @@ async def _send_summary(
     status_msg = await message.answer("Ищу краткий пересказ на gdzbakulin.ru...")
 
     cached = await get_cached_summary(grade, subject, book_url, paragraph)
-    if cached:
+    if cached and cached[0] and _is_bakulin_chapter_url(cached[0]) and cached[1]:
         result_url, summary_text = cached
         source_label = "из кэша"
     else:
