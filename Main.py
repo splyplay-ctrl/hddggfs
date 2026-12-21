@@ -704,6 +704,81 @@ def _extract_summary_text(html: str) -> str:
     return "\n".join(blocks).strip()
 
 
+def _parse_paragraph_ranges_from_soup(soup: BeautifulSoup, base_url: str) -> list[tuple[str, str, int, int]]:
+    """
+    Возвращает список (label, full_url, start_num, end_num) для страниц параграфов,
+    включая сдвоенные диапазоны вида 14-15, 14–15, prt-14-15.
+    """
+    results: list[tuple[str, str, int, int]] = []
+    seen_urls: set[str] = set()
+
+    for a in soup.select("a[href]"):
+        raw_href = (a.get("href") or "").strip()
+        if not raw_href or raw_href.startswith("#"):
+            continue
+        full_url = urljoin(base_url, raw_href)
+        if BAKULIN_URL not in full_url:
+            continue
+        low_url = full_url.lower()
+        if any(bad in low_url for bad in ("?s=", "/tag/", "/author/", "/page/", "feed")):
+            continue
+        if not _is_bakulin_chapter_url(full_url):
+            continue
+
+        text = " ".join(a.get_text(" ", strip=True).split())
+        text_l = text.lower()
+        haystack = f"{text_l} {low_url}"
+
+        ranges: list[tuple[int, int]] = []
+
+        # 1) Диапазоны вида 14-15 / 14–15 / 14—15 / 14/15
+        for m in re.finditer(r"(?<!\d)(\d{1,3})\s*[-–—/]\s*(\d{1,3})(?!\d)", haystack):
+            start_n, end_n = int(m.group(1)), int(m.group(2))
+            # Отсекаем годы вида 2024-2025
+            if start_n >= 1900 or end_n >= 1900:
+                continue
+            if 0 < start_n <= end_n <= start_n + 5:
+                ranges.append((start_n, end_n))
+
+        # 2) Одиночные параграфы (если в ссылке/тексте явно параграф/prt, но без диапазона)
+        if not ranges:
+            m_prt = re.search(r"(?:prt|par|paragraf|параграф|§)[-_/\s]*(\d{1,3})(?!\d)", haystack)
+            if m_prt:
+                n = int(m_prt.group(1))
+                if 0 < n < 300:
+                    ranges.append((n, n))
+
+        if not ranges:
+            continue
+
+        # Предпочитаем первый найденный диапазон в тексте/ссылке
+        start_n, end_n = ranges[0]
+        if full_url in seen_urls:
+            continue
+        seen_urls.add(full_url)
+        label = text[:60] if text else f"§{start_n}-{end_n}"
+        results.append((label, full_url, start_n, end_n))
+
+    return results
+
+
+def _pick_best_paragraph_url(
+    entries: list[tuple[str, str, int, int]], target_num: int
+) -> Optional[tuple[str, str]]:
+    """
+    Подбирает лучшую ссылку под запрошенный номер параграфа:
+    - точное попадание в диапазон [start, end] (включая сдвоенные 14-15)
+    - при прочих равных предпочитает более узкий диапазон (например 14-15 лучше 1-30)
+    """
+    matching = [e for e in entries if e[2] <= target_num <= e[3]]
+    if not matching:
+        return None
+    matching.sort(key=lambda e: (e[3] - e[2], 0 if e[2] == e[3] else 1, e[2]))
+    best = matching[0]
+    return best[1], best[0]
+
+
+
 def _is_bakulin_chapter_url(url: str) -> bool:
     path = url.replace(BAKULIN_URL, "").strip("/").lower()
     if not path:
@@ -711,7 +786,14 @@ def _is_bakulin_chapter_url(url: str) -> bool:
     # Отсекаем архивные/каталожные страницы вида /7-klass/geografiya/
     if re.fullmatch(r"\d+-klass/[a-z0-9_-]+", path):
         return False
-    return ("kratk" in path or "pereskaz" in path or "prt-" in path or "par" in path or len(path.split("/")) >= 3)
+    return (
+        "kratk" in path
+        or "pereskaz" in path
+        or "prt-" in path
+        or "par" in path
+        or "medinskiy" in path
+        or len(path.split("/")) >= 3
+    )
 
 
 async def parse_bakulin_summary_from_book(
@@ -723,20 +805,32 @@ async def parse_bakulin_summary_from_book(
 ) -> tuple[Optional[str], str]:
     """
     Ищет конкретную страницу пересказа параграфа на gdzbakulin.ru:
-    1) внутри выбранного учебника;
-    2) через поиск по /kratkie-soderzhaniya/ и /prt-{num}-;
+    1) внутри оглавления выбранного учебника (с поддержкой сдвоенных параграфов 14-15);
+    2) через поиск по /kratkie-soderzhaniya/ и диапазонам;
     3) никогда не возвращает каталог /7-klass/geografiya/ как готовый пересказ.
     """
     par_clean = re.findall(r"\d+", paragraph)
     par_num = par_clean[0] if par_clean else paragraph.strip()
+    target_num = int(par_num) if par_num.isdigit() else -1
     keywords = SUMMARY_SUBJECT_SLUGS.get(subject_slug, (subject_slug,))
     subject_ru = keywords[1] if len(keywords) > 1 else subject_slug
 
-    # 1. Пробуем найти ссылку на параграф внутри выбранного учебника
-    if book_url and BAKULIN_URL in book_url and _is_bakulin_chapter_url(book_url):
+    # 1. Пробуем найти ссылку на параграф (в т.ч. сдвоенный 14-15) внутри выбранного учебника
+    if book_url and BAKULIN_URL in book_url:
         book_html = await fetch_html(session, book_url)
         if book_html:
             soup = BeautifulSoup(book_html, "lxml")
+            entries = _parse_paragraph_ranges_from_soup(soup, book_url)
+            picked = _pick_best_paragraph_url(entries, target_num) if target_num > 0 else None
+            if picked:
+                best_url, _ = picked
+                page_html = await fetch_html(session, best_url)
+                if page_html:
+                    txt = _extract_summary_text(page_html)
+                    if txt:
+                        return best_url, txt
+
+            # Запасной текстовый/href-матчинг внутри учебника (на случай нестандартных ссылок)
             par_candidates: list[tuple[int, str]] = []
             for a in soup.select("a[href]"):
                 raw_href = a.get("href", "")
@@ -1252,16 +1346,18 @@ async def _send_summary(
 
     status_msg = await message.answer("Ищу краткий пересказ на gdzbakulin.ru...")
 
-    cached = await get_cached_summary(grade, subject, book_url, paragraph)
+    par_digits = re.findall(r"\d+", paragraph)
+    par_key = par_digits[0] if par_digits else paragraph.strip()
+    cached = await get_cached_summary(grade, subject, book_url, par_key)
     if cached and cached[0] and _is_bakulin_chapter_url(cached[0]) and cached[1]:
         result_url, summary_text = cached
         source_label = "из кэша"
     else:
         result_url, summary_text = await parse_bakulin_summary_from_book(
-            http_session, book_url, grade, subject, paragraph
+            http_session, book_url, grade, subject, par_key
         )
         if result_url and summary_text:
-            await save_cached_summary(grade, subject, book_url, paragraph, result_url, summary_text)
+            await save_cached_summary(grade, subject, book_url, par_key, result_url, summary_text)
         source_label = "с gdzbakulin.ru"
 
     header = f"<b>§{paragraph} — краткий пересказ</b> ({source_label})\nСсылка: {result_url}"
