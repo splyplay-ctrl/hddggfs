@@ -41,7 +41,7 @@ def get_railway_token() -> str:
 BOT_TOKEN = get_railway_token()
 DB_PATH = os.getenv("DB_PATH", "gdz_cache.db").strip() or "gdz_cache.db"
 REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "15"))
-MAX_IMAGES = int(os.getenv("MAX_IMAGES", "1"))
+MAX_IMAGES = int(os.getenv("MAX_IMAGES", "4"))
 PLAYWRIGHT_CLEAN = os.getenv("PLAYWRIGHT_CLEAN", "0").strip().lower() in ("1", "true", "yes")
 
 logging.basicConfig(
@@ -372,21 +372,54 @@ def _canonical_img_key(url: str) -> str:
     return base
 
 
-def _extract_images_from_soup(soup: BeautifulSoup) -> list[str]:
-    containers = soup.select(
-        ".task-img-container, .solution-img, .exercise-img, .task-solution, "
-        ".sp-body, .entry-content, article, main"
+def _is_inside_junk_block(img) -> bool:
+    for parent in img.parents:
+        if not getattr(parent, "name", None):
+            continue
+        cls_id = " ".join(
+            [
+                " ".join(parent.get("class") or []),
+                str(parent.get("id") or ""),
+            ]
+        ).lower()
+        if any(
+            bad in cls_id
+            for bad in (
+                "header", "footer", "sidebar", "aside", "nav", "menu",
+                "related", "recommend", "similar", "other-books", "books-list",
+                "comment", "promo", "banner", "ads", "photo-gdz", "gdz-photo",
+            )
+        ):
+            return True
+    return False
+
+
+def _extract_images_from_soup(
+    soup: BeautifulSoup, target_num: Optional[str] = None, max_items: int = 4
+) -> list[str]:
+    # Сначала ищем строго внутри контейнеров решения (без обложек и блоков «похожие/фото»)
+    strict_containers = soup.select(
+        ".task-img-container, .solution-img, .exercise-img, .task-solution, .task-body"
     )
     img_nodes = []
-    for c in containers:
+    for c in strict_containers:
         img_nodes.extend(c.select("img"))
+
+    if not img_nodes:
+        fallback_containers = soup.select(".sp-body, .entry-content, article, main")
+        for c in fallback_containers:
+            img_nodes.extend(c.select("img"))
     if not img_nodes:
         img_nodes = soup.select("img")
 
-    candidates: list[tuple[int, str]] = []
+    candidates: list[tuple[int, int, str]] = []
     seen_keys = set()
+    target_clean = (target_num or "").strip().lower()
 
-    for img in img_nodes:
+    for idx, img in enumerate(img_nodes):
+        if _is_inside_junk_block(img):
+            continue
+
         raw_src = (
             img.get("data-src")
             or img.get("data-lazy-src")
@@ -406,6 +439,7 @@ def _extract_images_from_soup(soup: BeautifulSoup) -> list[str]:
                 "cover", "book-cover", "books/", "emoji", "smile", "reaction",
                 "fire", "like", "dislike", "thumb", "rating", "vote", "ads",
                 "promo", "share", "sprite", "placeholder", "blank", "gdz-ru",
+                "photo", "camera", "qr",
             )
         ):
             continue
@@ -433,24 +467,45 @@ def _extract_images_from_soup(soup: BeautifulSoup) -> list[str]:
         ).lower()
         if any(
             bad in cls_and_alt
-            for bad in ("cover", "emoji", "reaction", "rating", "logo", "header", "footer")
+            for bad in ("cover", "emoji", "reaction", "rating", "logo", "header", "footer", "photo")
         ):
             continue
+
+        # Проверяем ближайший заголовок/текст перед картинкой (для страниц где 5., 6., 7. идут отдельно)
+        context_txt = ""
+        prev = img.find_previous(["h1", "h2", "h3", "h4", "p", "div", "span"])
+        if prev:
+            context_txt = " ".join(prev.get_text(" ", strip=True).lower().split())[-60:]
 
         score = 0
         if any(good in lower_src for good in ("task", "nomer", "zadanie", "resheb", "otvet", "upload", "img", "page")):
             score += 3
         if w >= 400 or h >= 250:
             score += 2
+        if target_clean and (
+            re.search(rf"(^|[^\d]){re.escape(target_clean)}[.)\s]", context_txt)
+            or re.search(rf"[-_]{re.escape(target_clean)}(?:[-_.]|$)", lower_src)
+        ):
+            score += 10
 
         key = _canonical_img_key(full_src)
         if key in seen_keys:
             continue
         seen_keys.add(key)
-        candidates.append((score, full_src))
+        candidates.append((score, idx, full_src))
 
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    return [u for _, u in candidates[: max(1, MAX_IMAGES)]]
+    if not candidates:
+        return []
+
+    # Если нашли точное совпадение по номеру задания (например 5. или 6.) — берём его первым
+    max_score = max(c[0] for c in candidates)
+    if target_clean and max_score >= 10:
+        matched = [c for c in candidates if c[0] >= 10]
+        matched.sort(key=lambda x: (-x[0], x[1]))
+        return [u for _, _, u in matched[: max(1, min(max_items, MAX_IMAGES))]]
+
+    candidates.sort(key=lambda x: (-x[0], x[1]))
+    return [u for _, _, u in candidates[: max(1, min(max_items, MAX_IMAGES))]]
 
 
 async def parse_task_solution(
@@ -580,7 +635,7 @@ async def parse_task_solution(
         return book_url, []
 
     task_soup = BeautifulSoup(task_html, "lxml")
-    images = _extract_images_from_soup(task_soup)
+    images = _extract_images_from_soup(task_soup, target_num=num_str or page_clean, max_items=MAX_IMAGES)
     return task_url, images
 
 
