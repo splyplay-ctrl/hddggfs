@@ -666,6 +666,71 @@ async def parse_task_solution(
 
 
 # -------------------- ПАРСЕР КРАТКИХ ПЕРЕСКАЗОВ (gdzbakulin.ru) -------------------- #
+def _extract_bakulin_images(soup: BeautifulSoup, base_url: str, max_items: int = 4) -> list[str]:
+    container = soup.select_one(
+        ".entry-content, .post-content, article, .content, main, #content"
+    ) or soup
+    img_nodes = container.select("img")
+    results: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+
+    for idx, img in enumerate(img_nodes):
+        if _is_inside_junk_block(img):
+            continue
+        raw_src = (
+            img.get("data-src")
+            or img.get("data-lazy-src")
+            or img.get("data-original")
+            or img.get("src")
+            or ""
+        ).strip()
+        if not raw_src:
+            continue
+        full_src = urljoin(base_url, raw_src)
+        low = full_src.lower()
+        if any(
+            bad in low
+            for bad in (
+                "logo", "icon", "avatar", "banner", "counter", "favicon", ".svg",
+                "emoji", "smile", "reaction", "thumb", "rating", "ads", "promo",
+                "share", "sprite", "placeholder", "blank", "qr",
+            )
+        ):
+            continue
+        if not any(ext in low for ext in (".png", ".jpg", ".jpeg", ".webp")):
+            continue
+
+        def _to_int(val: Optional[str]) -> int:
+            if not val:
+                return 0
+            digits = re.findall(r"\d+", val)
+            return int(digits[0]) if digits else 0
+
+        w = _to_int(img.get("width") or img.get("data-width"))
+        h = _to_int(img.get("height") or img.get("data-height"))
+        if (w and w < 220) or (h and h < 120):
+            continue
+
+        score = 0
+        if any(g in low for g in ("upload", "wp-content", "pereskaz", "kratk", "prt", "par", "img", "page")):
+            score += 4
+        if w >= 400 or h >= 250:
+            score += 3
+        if "2025" in low or "2024" in low:
+            score += 2
+        if re.search(r"[-_/]202[0-2](?:[-_/]|$)", low) and "2024" not in low and "2025" not in low:
+            score -= 4
+
+        key = _canonical_img_key(full_src)
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append((score, idx, full_src))
+
+    results.sort(key=lambda x: (-x[0], x[1]))
+    return [u for _, _, u in results[: max(1, max_items)]]
+
+
 def _extract_summary_text(html: str) -> str:
     soup = BeautifulSoup(html, "lxml")
     for tag in soup.select("script, style, nav, header, footer, aside, form, .ads, .banner, .menu, .comments"):
@@ -802,7 +867,7 @@ async def parse_bakulin_summary_from_book(
     grade: str,
     subject_slug: str,
     paragraph: str,
-) -> tuple[Optional[str], str]:
+) -> tuple[Optional[str], str, list[str]]:
     """
     Ищет конкретную страницу пересказа параграфа на gdzbakulin.ru:
     1) внутри оглавления выбранного учебника (с поддержкой сдвоенных параграфов 14-15);
@@ -826,9 +891,10 @@ async def parse_bakulin_summary_from_book(
                 best_url, _ = picked
                 page_html = await fetch_html(session, best_url)
                 if page_html:
+                    imgs = _extract_bakulin_images(BeautifulSoup(page_html, "lxml"), best_url, max_items=MAX_IMAGES)
                     txt = _extract_summary_text(page_html)
-                    if txt:
-                        return best_url, txt
+                    if imgs or txt:
+                        return best_url, txt, imgs
 
             # Запасной текстовый/href-матчинг внутри учебника (на случай нестандартных ссылок)
             par_candidates: list[tuple[int, str]] = []
@@ -857,9 +923,10 @@ async def parse_bakulin_summary_from_book(
                 best_url = par_candidates[0][1]
                 page_html = await fetch_html(session, best_url)
                 if page_html:
+                    imgs = _extract_bakulin_images(BeautifulSoup(page_html, "lxml"), best_url, max_items=MAX_IMAGES)
                     txt = _extract_summary_text(page_html)
-                    if txt:
-                        return best_url, txt
+                    if imgs or txt:
+                        return best_url, txt, imgs
 
     # 2. Целевой поиск по сайту именно краткого содержания параграфа
     queries = [
@@ -903,14 +970,15 @@ async def parse_bakulin_summary_from_book(
             break
 
     if not candidates:
-        return last_search_url or f"{BAKULIN_URL}/?s={quote(f'{subject_ru} {grade} {par_num}')}", ""
+        return last_search_url or f"{BAKULIN_URL}/?s={quote(f'{subject_ru} {grade} {par_num}')}", "", []
 
     candidates.sort(key=lambda x: x[0], reverse=True)
     best_url = candidates[0][1]
     page_html = await fetch_html(session, best_url)
     if not page_html:
-        return best_url, ""
-    return best_url, _extract_summary_text(page_html)
+        return best_url, "", []
+    imgs = _extract_bakulin_images(BeautifulSoup(page_html, "lxml"), best_url, max_items=MAX_IMAGES)
+    return best_url, _extract_summary_text(page_html), imgs
 
 
 async def capture_solution_playwright(task_url: str) -> Optional[BufferedInputFile]:
@@ -1348,23 +1416,51 @@ async def _send_summary(
 
     par_digits = re.findall(r"\d+", paragraph)
     par_key = par_digits[0] if par_digits else paragraph.strip()
+    summary_images: list[str] = []
+
     cached = await get_cached_summary(grade, subject, book_url, par_key)
     if cached and cached[0] and _is_bakulin_chapter_url(cached[0]) and cached[1]:
         result_url, summary_text = cached
         source_label = "из кэша"
     else:
-        result_url, summary_text = await parse_bakulin_summary_from_book(
+        result_url, summary_text, summary_images = await parse_bakulin_summary_from_book(
             http_session, book_url, grade, subject, par_key
         )
-        if result_url and summary_text:
+        if result_url and (summary_text or summary_images):
             await save_cached_summary(grade, subject, book_url, par_key, result_url, summary_text)
         source_label = "с gdzbakulin.ru"
 
     header = f"<b>§{paragraph} — краткий пересказ</b> ({source_label})\nСсылка: {result_url}"
 
+    # На gdzbakulin пересказ часто отдаётся картинками — отправляем их в первую очередь
+    sent_any = False
+    seen_hashes = set()
+    for img_url in summary_images[: max(1, MAX_IMAGES)]:
+        raw_photo = await download_image_raw(http_session, img_url, referer=result_url or BAKULIN_URL)
+        if not raw_photo:
+            continue
+        file_hash = hashlib.md5(raw_photo.data).hexdigest()
+        if file_hash in seen_hashes:
+            continue
+        seen_hashes.add(file_hash)
+        try:
+            if not sent_any:
+                await status_msg.delete()
+            await message.answer_photo(
+                photo=raw_photo,
+                caption=header if not sent_any else None,
+            )
+            sent_any = True
+        except Exception as exc:
+            logger.warning("Не удалось отправить картинку пересказа %s: %s", img_url, exc)
+
+    if sent_any:
+        await message.answer("Можешь написать следующий номер параграфа или /start для смены учебника.")
+        return
+
     if not summary_text:
         await status_msg.edit_text(
-            f"{header}\n\nНе удалось автоматически вытащить текст — открой ссылку выше."
+            f"{header}\n\nКартинки и текст не найдены — открой ссылку выше."
         )
         await message.answer("Можешь написать другой номер параграфа или /start для смены учебника.")
         return
