@@ -470,7 +470,7 @@ def _extract_images_from_soup(
         if re.search(r"[-_/]202[0-2](?:[-_/]|$)", lower_src) and "2024" not in lower_src:
             continue
 
-        if not any(ext in lower_src for ext in (".png", ".jpg", ".jpeg", ".webp")):
+        if not any(ext in lower_src for ext in (".png", ".jpg", ".jpeg", ".webp")) and "upload" not in lower_src:
             continue
 
         def _to_int(val: Optional[str]) -> int:
@@ -666,6 +666,25 @@ async def parse_task_solution(
 
 
 # -------------------- ПАРСЕР КРАТКИХ ПЕРЕСКАЗОВ (gdzbakulin.ru) -------------------- #
+def _pick_best_from_srcset(srcset: str, base_url: str) -> str:
+    parts = [p.strip() for p in (srcset or "").split(",") if p.strip()]
+    best_url = ""
+    best_w = -1
+    for p in parts:
+        tokens = p.split()
+        if not tokens:
+            continue
+        u = urljoin(base_url, tokens[0])
+        w = 0
+        if len(tokens) > 1 and tokens[1].endswith("w"):
+            digits = re.findall(r"\d+", tokens[1])
+            w = int(digits[0]) if digits else 0
+        if w >= best_w:
+            best_w = w
+            best_url = u
+    return best_url
+
+
 def _extract_bakulin_images(soup: BeautifulSoup, base_url: str, max_items: int = 4) -> list[str]:
     container = soup.select_one(
         ".entry-content, .post-content, article, .content, main, #content"
@@ -674,6 +693,12 @@ def _extract_bakulin_images(soup: BeautifulSoup, base_url: str, max_items: int =
     results: list[tuple[int, int, str]] = []
     seen: set[str] = set()
 
+    bad_tokens = (
+        "logo", "icon", "avatar", "banner", "counter", "favicon", ".svg",
+        "emoji", "smile", "reaction", "thumb", "rating", "ads", "promo",
+        "share", "sprite", "placeholder", "blank", "qr", "gravatar",
+    )
+
     for idx, img in enumerate(img_nodes):
         if _is_inside_junk_block(img):
             continue
@@ -681,23 +706,17 @@ def _extract_bakulin_images(soup: BeautifulSoup, base_url: str, max_items: int =
             img.get("data-src")
             or img.get("data-lazy-src")
             or img.get("data-original")
+            or img.get("data-full")
+            or img.get("data-large")
+            or _pick_best_from_srcset(img.get("data-srcset") or img.get("srcset") or "", base_url)
             or img.get("src")
             or ""
         ).strip()
-        if not raw_src:
+        if not raw_src or raw_src.startswith("data:image"):
             continue
         full_src = urljoin(base_url, raw_src)
         low = full_src.lower()
-        if any(
-            bad in low
-            for bad in (
-                "logo", "icon", "avatar", "banner", "counter", "favicon", ".svg",
-                "emoji", "smile", "reaction", "thumb", "rating", "ads", "promo",
-                "share", "sprite", "placeholder", "blank", "qr",
-            )
-        ):
-            continue
-        if not any(ext in low for ext in (".png", ".jpg", ".jpeg", ".webp")):
+        if any(bad in low for bad in bad_tokens):
             continue
 
         def _to_int(val: Optional[str]) -> int:
@@ -708,24 +727,45 @@ def _extract_bakulin_images(soup: BeautifulSoup, base_url: str, max_items: int =
 
         w = _to_int(img.get("width") or img.get("data-width"))
         h = _to_int(img.get("height") or img.get("data-height"))
-        if (w and w < 220) or (h and h < 120):
+        if (w and w < 140) or (h and h < 90):
             continue
 
         score = 0
-        if any(g in low for g in ("upload", "wp-content", "pereskaz", "kratk", "prt", "par", "img", "page")):
+        if any(ext in low for ext in (".png", ".jpg", ".jpeg", ".webp")):
+            score += 3
+        if any(g in low for g in ("upload", "wp-content", "pereskaz", "kratk", "prt", "par", "img", "page", "medinsk", "istor")):
             score += 4
         if w >= 400 or h >= 250:
             score += 3
         if "2025" in low or "2024" in low:
-            score += 2
-        if re.search(r"[-_/]202[0-2](?:[-_/]|$)", low) and "2024" not in low and "2025" not in low:
-            score -= 4
+            score += 1
 
         key = _canonical_img_key(full_src)
         if key in seen:
             continue
         seen.add(key)
         results.append((score, idx, full_src))
+
+    # Запасной сбор: ссылки <a>, ведущие напрямую на картинки внутри статьи
+    if not results:
+        for idx, a in enumerate(container.select("a[href]")):
+            href = urljoin(base_url, (a.get("href") or "").strip())
+            low = href.lower()
+            if any(ext in low for ext in (".png", ".jpg", ".jpeg", ".webp")) and not any(b in low for b in bad_tokens):
+                key = _canonical_img_key(href)
+                if key not in seen:
+                    seen.add(key)
+                    results.append((2, 1000 + idx, href))
+
+    # Запасной сбор: og:image / twitter:image
+    if not results:
+        for meta in soup.select('meta[property="og:image"], meta[name="twitter:image"]'):
+            content = (meta.get("content") or "").strip()
+            if content:
+                full_src = urljoin(base_url, content)
+                low = full_src.lower()
+                if not any(b in low for b in bad_tokens):
+                    results.append((1, 2000, full_src))
 
     results.sort(key=lambda x: (-x[0], x[1]))
     return [u for _, _, u in results[: max(1, max_items)]]
@@ -1028,7 +1068,7 @@ async def download_image_raw(
                 if resp.status != 200:
                     return None
                 raw = await resp.read()
-        if len(raw) < 1500:
+        if len(raw) < 500:
             return None
         ext = ".png" if ".png" in img_url.lower() else ".jpg"
         digest = hashlib.md5(raw).hexdigest()[:8]
@@ -1457,6 +1497,14 @@ async def _send_summary(
     if sent_any:
         await message.answer("Можешь написать следующий номер параграфа или /start для смены учебника.")
         return
+
+    if result_url and result_url.startswith("http"):
+        shot = await capture_solution_playwright(result_url)
+        if shot:
+            await status_msg.delete()
+            await message.answer_photo(photo=shot, caption=header)
+            await message.answer("Можешь написать следующий номер параграфа или /start для смены учебника.")
+            return
 
     if not summary_text:
         await status_msg.edit_text(
