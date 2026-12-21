@@ -51,6 +51,8 @@ logging.basicConfig(
 logger = logging.getLogger("gdz_bot")
 
 BASE_URL = os.getenv("GDZ_BASE_URL", "https://gdz.ru").rstrip("/")
+BAKULIN_URL = os.getenv("BAKULIN_BASE_URL", "https://gdzbakulin.ru").rstrip("/")
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -62,12 +64,37 @@ HEADERS = {
 
 SCRAPE_SEMAPHORE = asyncio.Semaphore(3)
 
-# Приоритет по предметам:
-# - для алгебры первыми идут Макарычев / Миндюк
-# - для английского первым идёт Spotlight
+# Предметы для ГДЗ (gdz.ru)
+SUBJECTS = {
+    "Математика": "matematika",
+    "Алгебра": "algebra",
+    "Геометрия": "geometria",
+    "Русский язык": "russkii_yazik",
+    "Английский язык": "english",
+    "Физика": "fizika",
+    "Химия": "himiya",
+    "Информатика": "informatika",
+    "История": "istoriya",
+    "География": "geografiya",
+    "Биология": "biologiya",
+}
+
+# Предметы, у которых есть краткий пересказ параграфа (gdzbakulin.ru)
+SUMMARY_SUBJECT_SLUGS = {
+    "istoriya": ("istoriya", "история", "history"),
+    "geografiya": ("geografiya", "география", "geography"),
+    "biologiya": ("biologiya", "биология", "biology"),
+    "fizika": ("fizika", "физика", "physics"),
+}
+
+# Приоритет по предметам
 PRIORITY_BY_SUBJECT = {
     "algebra": ("макарычев", "миндюк", "нешков", "суворова", "мерзляк", "алимов", "мордкович"),
     "english": ("spotlight", "ваулина", "дули", "биболетова", "афанасьева", "rainbow", "starlight"),
+    "istoriya": ("мединский", "торкунов", "арсентьев", "виноградов", "агибалова", "донской"),
+    "geografiya": ("алексеев", "николина", "климанова", "дронов", "домогацких"),
+    "biologiya": ("пасечник", "пономарева", "сонин", "колесов", "драгомилов"),
+    "fizika": ("перышкин", "мякишев", "касьянов", "грачев"),
 }
 
 DEFAULT_PRIORITY_AUTHORS = (
@@ -79,6 +106,9 @@ DEFAULT_PRIORITY_AUTHORS = (
     "атанасян",
     "ладыженская",
     "перышкин",
+    "мединский",
+    "алексеев",
+    "пасечник",
 )
 
 
@@ -86,9 +116,10 @@ DEFAULT_PRIORITY_AUTHORS = (
 class GDZState(StatesGroup):
     choosing_class = State()
     choosing_subject = State()
+    choosing_mode = State()   # Упражнения/ответы (gdz.ru) vs Краткий пересказ (gdzbakulin.ru)
     entering_book = State()
     entering_page = State()   # для английского (Spotlight): страница / упражнение
-    entering_task = State()   # для остальных предметов: номер задания
+    entering_task = State()   # для остальных предметов: номер задания или §
 
 
 # ----------------------------- DB / CACHE ----------------------------- #
@@ -109,6 +140,20 @@ async def init_db() -> None:
                 image_urls TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(grade, subject, book_url, task_number)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS summary_cache (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                grade TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                paragraph TEXT NOT NULL,
+                result_url TEXT,
+                summary_text TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(grade, subject, paragraph)
             )
             """
         )
@@ -155,19 +200,40 @@ async def save_cached_task(
         await db.commit()
 
 
-# ----------------------------- PARSER ----------------------------- #
-SUBJECTS = {
-    "Математика": "matematika",
-    "Алгебра": "algebra",
-    "Геометрия": "geometria",
-    "Русский язык": "russkii_yazik",
-    "Английский язык": "english",
-    "Физика": "fizika",
-    "Химия": "himiya",
-    "Информатика": "informatika",
-}
+async def get_cached_summary(
+    grade: str, subject: str, paragraph: str
+) -> Optional[tuple[str, str]]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """
+            SELECT result_url, summary_text
+            FROM summary_cache
+            WHERE grade = ? AND subject = ? AND paragraph = ?
+            """,
+            (grade, subject, paragraph),
+        )
+        row = await cursor.fetchone()
+        if not row:
+            return None
+        return row[0], row[1]
 
 
+async def save_cached_summary(
+    grade: str, subject: str, paragraph: str, result_url: str, summary_text: str
+) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO summary_cache
+                (grade, subject, paragraph, result_url, summary_text)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (grade, subject, paragraph, result_url, summary_text),
+        )
+        await db.commit()
+
+
+# ----------------------------- HTTP & PARSER ----------------------------- #
 async def fetch_html(session: aiohttp.ClientSession, url: str) -> Optional[str]:
     try:
         async with SCRAPE_SEMAPHORE:
@@ -347,7 +413,7 @@ async def parse_task_solution(
     page_clean = (page_number or "").strip().lower()
     task_url: Optional[str] = None
 
-    # Для английского (Spotlight): ищем ТОЛЬКО по странице (page_clean), не даём task_clean ("2") перехватить ссылку
+    # Для английского (Spotlight): ищем ТОЛЬКО по странице
     if page_clean:
         page_candidates: list[tuple[int, str]] = []
         for a in soup.select("a[href]"):
@@ -380,19 +446,21 @@ async def parse_task_solution(
         else:
             task_url = urljoin(book_url.rstrip("/") + "/", f"page-{quote(page_clean)}/")
 
-    # Обычный поиск по номеру задания (только когда страница не задана)
+    # Обычный поиск по номеру задания / параграфа (только когда страница не задана)
     if not task_url:
         for a in soup.select("a[href]"):
             text = a.get_text(strip=True).lower()
             href = a.get("href", "")
             if text == task_clean or re.search(
-                rf"(^|[-_/]){re.escape(task_clean)}([-_/]|$)", href.lower()
+                rf"(^|[-_/])(par|p|task|nomer|zadanie)?[-_]?{re.escape(task_clean)}([-_/]|$)",
+                href.lower(),
             ):
                 if (
                     book_url.rstrip("/") in urljoin(BASE_URL, href)
                     or "task" in href
                     or "nomer" in href
                     or "zadanie" in href
+                    or "par" in href
                 ):
                     task_url = urljoin(BASE_URL, href)
                     break
@@ -409,6 +477,124 @@ async def parse_task_solution(
     task_soup = BeautifulSoup(task_html, "lxml")
     images = _extract_images_from_soup(task_soup)
     return task_url, images
+
+
+# -------------------- ПАРСЕР КРАТКИХ ПЕРЕСКАЗОВ (gdzbakulin.ru) -------------------- #
+def _extract_summary_text(html: str) -> str:
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup.select("script, style, nav, header, footer, aside, form, .ads, .banner, .menu, .comments"):
+        tag.decompose()
+
+    container = soup.select_one(
+        ".entry-content, .post-content, article, .content, main, #content"
+    ) or soup.body
+    if not container:
+        return ""
+
+    blocks: list[str] = []
+    for el in container.find_all(["h1", "h2", "h3", "p", "li"]):
+        txt = " ".join(el.get_text(" ", strip=True).split())
+        if len(txt) < 15:
+            continue
+        if any(
+            skip in txt.lower()
+            for skip in (
+                "читать далее",
+                "поделиться",
+                "комментари",
+                "подписаться",
+                "все права защищены",
+                "содержание",
+            )
+        ):
+            continue
+        if el.name in ("h1", "h2", "h3"):
+            blocks.append(f"\n<b>{txt}</b>")
+        elif el.name == "li":
+            blocks.append(f"• {txt}")
+        else:
+            blocks.append(txt)
+
+    result = "\n".join(blocks).strip()
+    return result
+
+
+async def parse_bakulin_summary(
+    session: aiohttp.ClientSession,
+    grade: str,
+    subject_slug: str,
+    paragraph: str,
+) -> tuple[Optional[str], str]:
+    """
+    Ищет краткий пересказ параграфа на gdzbakulin.ru.
+    Использует поиск по сайту (/?s=...) и запасной обход главной/категории.
+    """
+    keywords = SUMMARY_SUBJECT_SLUGS.get(subject_slug, (subject_slug,))
+    subject_ru = keywords[1] if len(keywords) > 1 else subject_slug
+    par_clean = re.findall(r"\d+", paragraph)
+    par_num = par_clean[0] if par_clean else paragraph.strip()
+
+    search_queries = [
+        f"{subject_ru} {grade} класс параграф {par_num} краткий пересказ",
+        f"{subject_ru} {grade} класс {par_num}",
+        f"параграф {par_num} {subject_ru}",
+    ]
+
+    candidate_urls: list[tuple[int, str]] = []
+    seen = set()
+
+    for query in search_queries:
+        search_url = f"{BAKULIN_URL}/?s={quote(query)}"
+        html = await fetch_html(session, search_url)
+        if not html:
+            continue
+        soup = BeautifulSoup(html, "lxml")
+
+        for a in soup.select("a[href]"):
+            raw_href = a.get("href", "")
+            full_href = urljoin(BAKULIN_URL, raw_href)
+            if BAKULIN_URL not in full_href:
+                continue
+            if any(bad in full_href.lower() for bad in ("?s=", "#", "/tag/", "/author/", "/page/")):
+                continue
+            if full_href.rstrip("/") == BAKULIN_URL:
+                continue
+            if full_href in seen:
+                continue
+            seen.add(full_href)
+
+            title = " ".join(a.get_text(" ", strip=True).lower().split())
+            haystack = f"{title} {full_href.lower()}"
+
+            score = 0
+            if any(kw in haystack for kw in keywords):
+                score += 4
+            if re.search(rf"(?:^|\D){re.escape(grade)}(?:\D|$)", haystack):
+                score += 3
+            if re.search(rf"(?:параграф|§|par|p)?\s*[-_]?\s*{re.escape(par_num)}(?:\D|$)", haystack):
+                score += 5
+            if "пересказ" in haystack or "кратк" in haystack or "конспект" in haystack:
+                score += 2
+
+            if score >= 4:
+                candidate_urls.append((score, full_href))
+
+        if candidate_urls:
+            break
+
+    if not candidate_urls:
+        return f"{BAKULIN_URL}/?s={quote(search_queries[0])}", ""
+
+    candidate_urls.sort(key=lambda x: x[0], reverse=True)
+    best_url = candidate_urls[0][1]
+    logger.info("Выбран URL пересказа (gdzbakulin): %s", best_url)
+
+    page_html = await fetch_html(session, best_url)
+    if not page_html:
+        return best_url, ""
+
+    summary_text = _extract_summary_text(page_html)
+    return best_url, summary_text
 
 
 async def capture_solution_playwright(task_url: str) -> Optional[BufferedInputFile]:
@@ -496,6 +682,16 @@ def subjects_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+def mode_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📘 Упражнения и ответы (ГДЗ)", callback_data="mode:gdz")],
+            [InlineKeyboardButton(text="📝 Краткий пересказ § (gdzbakulin)", callback_data="mode:summary")],
+            [InlineKeyboardButton(text="⬅️ Назад к предметам", callback_data="back:subjects")],
+        ]
+    )
+
+
 def books_kb(books: list[tuple[str, str]], page: int = 0, page_size: int = 8) -> InlineKeyboardMarkup:
     total = len(books)
     start = page * page_size
@@ -519,6 +715,23 @@ def books_kb(books: list[tuple[str, str]], page: int = 0, page_size: int = 8) ->
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
+def _split_telegram_text(text: str, limit: int = 3800) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        if len(current) + len(line) + 1 > limit:
+            if current:
+                chunks.append(current)
+            current = line[:limit]
+        else:
+            current = f"{current}\n{line}" if current else line
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 # ----------------------------- HANDLERS ----------------------------- #
 router = Router()
 
@@ -528,7 +741,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     await state.set_state(GDZState.choosing_class)
     await message.answer(
-        "Привет! Я бот-помощник с ГДЗ.\nВыбери класс:",
+        "Привет! Я бот-помощник с ГДЗ и краткими пересказами.\nВыбери класс:",
         reply_markup=grades_kb(),
     )
 
@@ -570,21 +783,12 @@ async def back_to_subjects(call: CallbackQuery, state: FSMContext) -> None:
     await call.answer()
 
 
-@router.callback_query(F.data.startswith("subj:"))
-async def select_subject(
-    call: CallbackQuery, state: FSMContext, http_session: aiohttp.ClientSession
+async def _load_books_for_subject(
+    call: CallbackQuery, state: FSMContext, http_session: aiohttp.ClientSession, grade: str, subject_slug: str
 ) -> None:
-    subject_slug = call.data.split(":", 1)[1]
-    data = await state.get_data()
-    grade = data.get("grade")
-    if not grade:
-        await call.message.edit_text("Сессия устарела. Нажми /start")
-        await call.answer()
-        return
-
     await call.message.edit_text("Ищу учебники на сайте...")
     books = await search_books(http_session, grade, subject_slug)
-    await state.update_data(subject=subject_slug, books=books, books_page=0)
+    await state.update_data(subject=subject_slug, mode="gdz", books=books, books_page=0)
 
     if not books:
         await state.set_state(GDZState.entering_book)
@@ -594,7 +798,6 @@ async def select_subject(
             f"Напиши автора (например: <code>{hint}</code>) "
             f"или отправь прямую ссылку с <b>{BASE_URL}</b>."
         )
-        await call.answer()
         return
 
     await state.set_state(GDZState.entering_book)
@@ -610,6 +813,60 @@ async def select_subject(
         "Выбери кнопкой, напиши автора или пришли ссылку:",
         reply_markup=books_kb(books, page=0),
     )
+
+
+@router.callback_query(F.data.startswith("subj:"))
+async def select_subject(
+    call: CallbackQuery, state: FSMContext, http_session: aiohttp.ClientSession
+) -> None:
+    subject_slug = call.data.split(":", 1)[1]
+    data = await state.get_data()
+    grade = data.get("grade")
+    if not grade:
+        await call.message.edit_text("Сессия устарела. Нажми /start")
+        await call.answer()
+        return
+
+    await state.update_data(subject=subject_slug)
+
+    # Для истории, географии, биологии и физики предлагаем выбор: ГДЗ или краткий пересказ
+    if subject_slug in SUMMARY_SUBJECT_SLUGS:
+        await state.set_state(GDZState.choosing_mode)
+        await call.message.edit_text(
+            f"Класс: <b>{grade}</b>\nЧто тебе нужно по этому предмету?",
+            reply_markup=mode_kb(),
+        )
+        await call.answer()
+        return
+
+    await _load_books_for_subject(call, state, http_session, str(grade), subject_slug)
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("mode:"))
+async def select_mode(
+    call: CallbackQuery, state: FSMContext, http_session: aiohttp.ClientSession
+) -> None:
+    mode = call.data.split(":", 1)[1]
+    data = await state.get_data()
+    grade = str(data.get("grade", ""))
+    subject_slug = str(data.get("subject", ""))
+    if not grade or not subject_slug:
+        await call.message.edit_text("Сессия устарела. Нажми /start")
+        await call.answer()
+        return
+
+    if mode == "summary":
+        await state.update_data(mode="summary")
+        await state.set_state(GDZState.entering_task)
+        await call.message.edit_text(
+            f"Режим: <b>Краткий пересказ параграфа</b> (gdzbakulin.ru)\n\n"
+            "Напиши номер параграфа (например: <code>5</code> или <code>12</code>):"
+        )
+        await call.answer()
+        return
+
+    await _load_books_for_subject(call, state, http_session, grade, subject_slug)
     await call.answer()
 
 
@@ -641,7 +898,7 @@ async def select_book_button(call: CallbackQuery, state: FSMContext) -> None:
         return
 
     title, book_url = books[idx]
-    await state.update_data(book_url=book_url, book_title=title, english_page=None)
+    await state.update_data(book_url=book_url, book_title=title, english_page=None, mode="gdz")
 
     if subject_slug == "english":
         await state.set_state(GDZState.entering_page)
@@ -653,7 +910,8 @@ async def select_book_button(call: CallbackQuery, state: FSMContext) -> None:
     else:
         await state.set_state(GDZState.entering_task)
         await call.message.edit_text(
-            f"Выбран учебник: <b>{title}</b>\n\nТеперь напиши номер задания (например: <code>42</code> или <code>15</code>):"
+            f"Выбран учебник: <b>{title}</b>\n\n"
+            "Теперь напиши номер задания или параграфа (например: <code>42</code> или <code>15</code>):"
         )
     await call.answer()
 
@@ -667,7 +925,7 @@ async def select_book_url_or_author(
     subject_slug = str(data.get("subject", ""))
 
     if text.startswith(("http://", "https://")):
-        await state.update_data(book_url=text, book_title=text, english_page=None)
+        await state.update_data(book_url=text, book_title=text, english_page=None, mode="gdz")
         if subject_slug == "english":
             await state.set_state(GDZState.entering_page)
             await message.answer(
@@ -675,7 +933,7 @@ async def select_book_url_or_author(
             )
         else:
             await state.set_state(GDZState.entering_task)
-            await message.answer("Ссылка принята. Теперь напиши номер задания:")
+            await message.answer("Ссылка принята. Теперь напиши номер задания или параграфа:")
         return
 
     grade = str(data.get("grade", ""))
@@ -695,6 +953,47 @@ async def select_book_url_or_author(
         f"Результаты по запросу <b>{text}</b>:",
         reply_markup=books_kb(books, page=0),
     )
+
+
+async def _send_summary(
+    message: Message,
+    state: FSMContext,
+    http_session: aiohttp.ClientSession,
+    paragraph: str,
+) -> None:
+    data = await state.get_data()
+    grade = str(data.get("grade", ""))
+    subject = str(data.get("subject", ""))
+
+    status_msg = await message.answer("Ищу краткий пересказ на gdzbakulin.ru...")
+
+    cached = await get_cached_summary(grade, subject, paragraph)
+    if cached:
+        result_url, summary_text = cached
+        source_label = "из кэша"
+    else:
+        result_url, summary_text = await parse_bakulin_summary(
+            http_session, grade, subject, paragraph
+        )
+        if result_url and summary_text:
+            await save_cached_summary(grade, subject, paragraph, result_url, summary_text)
+        source_label = "с gdzbakulin.ru"
+
+    header = f"<b>§{paragraph} — краткий пересказ</b> ({source_label})\nСсылка: {result_url}"
+
+    if not summary_text:
+        await status_msg.edit_text(
+            f"{header}\n\nНе удалось автоматически вытащить текст — открой ссылку выше."
+        )
+        await message.answer("Можешь написать другой номер параграфа или /start для смены предмета.")
+        return
+
+    await status_msg.delete()
+    full_text = f"{header}\n\n{summary_text}"
+    for chunk in _split_telegram_text(full_text):
+        await message.answer(chunk, disable_web_page_preview=True)
+
+    await message.answer("Можешь написать следующий номер параграфа или /start для смены предмета.")
 
 
 async def _send_solution(
@@ -786,7 +1085,6 @@ async def process_english_page_and_task(
         await message.answer("Напиши страницу и номер, например: <code>42 3</code>")
         return
 
-    # Поддерживаем форматы: "42 3", "стр 42 упр 3", "42", "p42 ex3"
     nums = re.findall(r"\d+", raw)
     if not nums:
         await message.answer("Не нашёл номер страницы. Пример: <code>42 3</code>")
@@ -804,7 +1102,12 @@ async def process_task_number(
 ) -> None:
     task_number = (message.text or "").strip()
     if not task_number or len(task_number) > 30:
-        await message.answer("Введи корректный номер задания.")
+        await message.answer("Введи корректный номер задания или параграфа.")
+        return
+
+    data = await state.get_data()
+    if data.get("mode") == "summary":
+        await _send_summary(message, state, http_session, paragraph=task_number)
         return
 
     await _send_solution(message, state, http_session, task_number=task_number, page_number=None)
