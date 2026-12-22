@@ -53,6 +53,7 @@ logger = logging.getLogger("gdz_bot")
 BASE_URL = os.getenv("GDZ_BASE_URL", "https://gdz.ru").rstrip("/")
 BAKULIN_URL = os.getenv("BAKULIN_BASE_URL", "https://gdzbakulin.ru").rstrip("/")
 GDZTUBE_URL = os.getenv("GDZTUBE_BASE_URL", "https://gdztube.com").rstrip("/")
+KRATKOED_URL = os.getenv("KRATKOED_BASE_URL", "https://kratkoed.ru").rstrip("/")
 
 HEADERS = {
     "User-Agent": (
@@ -1507,6 +1508,232 @@ async def parse_gdztube_summary_from_book(
     txt = _extract_gdztube_summary_no_theses(page_html)
     return best_url, txt, page_cap and not bool(txt)
 
+
+# -------------------- ПАРСЕР КРАТКИХ ПЕРЕСКАЗОВ (kratkoed.ru) -------------------- #
+def _is_kratkoed_blocked(html: str) -> bool:
+    if not html:
+        return True
+    low = html.lower()
+    if len(html) < 400:
+        return True
+    markers = (
+        "smartcaptcha",
+        "showcaptcha",
+        "g-recaptcha",
+        "hcaptcha",
+        "cf-turnstile",
+        "challenge-platform",
+        "ddos-guard",
+        "подтвердите, что вы не робот",
+        "проверка безопасности",
+        "captcha",
+    )
+    if any(m in low for m in markers):
+        if "kratkoe-soderzhanie" in low or "содержание" in low and len(html) > 10000:
+            return False
+        return True
+    return False
+
+
+async def fetch_kratkoed_html(session: aiohttp.ClientSession, url: str) -> tuple[Optional[str], bool]:
+    html = await fetch_html(session, url)
+    if html and not _is_kratkoed_blocked(html):
+        return html, False
+
+    pw_html = await fetch_html_playwright(url)
+    if pw_html and not _is_kratkoed_blocked(pw_html):
+        return pw_html, False
+
+    return html or pw_html, True
+
+
+def _extract_kratkoed_text(html: str) -> str:
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup.select(
+        "script, style, nav, header, footer, aside, form, .ads, .banner, .menu, "
+        ".comments, .comment-respond, .cookie, .cookies, .share, .social, "
+        ".breadcrumbs, .toc, .table-of-contents, .related, .sidebar"
+    ):
+        tag.decompose()
+
+    container = soup.select_one(
+        ".entry-content, .post-content, article, .content, main, #content"
+    ) or soup.body
+    if not container:
+        return ""
+
+    blocks: list[str] = []
+    for el in container.find_all(["h1", "h2", "h3", "h4", "p", "ul", "ol"]):
+        if el.name == "p" and el.find_parent(["ul", "ol"]):
+            continue
+        txt = " ".join(el.get_text(" ", strip=True).split())
+        if not txt:
+            continue
+        low = txt.lower()
+        if any(
+            skip in low
+            for skip in (
+                "читать далее",
+                "поделиться",
+                "комментари",
+                "подписаться",
+                "все права защищены",
+                "политикой конфиденциальности",
+                "файлов cookie",
+                "навигация по параграфам",
+                "похожие записи",
+            )
+        ):
+            continue
+
+        if el.name in ("ul", "ol"):
+            items = [" ".join(li.get_text(" ", strip=True).split()) for li in el.find_all("li")]
+            for it in items:
+                if len(it) >= 12:
+                    blocks.append(f"• {it}")
+            continue
+
+        if len(txt) < 12:
+            continue
+
+        if el.name in ("h1", "h2", "h3", "h4"):
+            blocks.append(f"\n<b>{txt}</b>")
+        else:
+            blocks.append(txt)
+
+    return "\n".join(blocks).strip()
+
+
+async def search_kratkoed_books(
+    session: aiohttp.ClientSession,
+    grade: str,
+    subject_slug: str,
+    author_query: Optional[str] = None,
+) -> tuple[list[tuple[str, str]], bool]:
+    keywords = SUMMARY_SUBJECT_SLUGS.get(subject_slug, (subject_slug,))
+    subj_path = keywords[0]
+    index_urls = [
+        f"{KRATKOED_URL}/{subj_path}/{subj_path}-{grade}-klass/",
+        f"{KRATKOED_URL}/{subj_path}/",
+        f"{KRATKOED_URL}/",
+    ]
+
+    books: list[tuple[int, str, str]] = []
+    seen: set[str] = set()
+    any_blocked = False
+
+    for idx_url in index_urls:
+        html, blocked = await fetch_kratkoed_html(session, idx_url)
+        if blocked:
+            any_blocked = True
+        if not html:
+            continue
+
+        soup = BeautifulSoup(html, "lxml")
+        for a in soup.select("a[href]"):
+            raw_href = (a.get("href") or "").strip()
+            if not raw_href or raw_href.startswith("#"):
+                continue
+            full_href = urljoin(idx_url, raw_href)
+            if KRATKOED_URL not in full_href:
+                continue
+            low_href = full_href.lower()
+            if any(bad in low_href for bad in ("/tag/", "/author/", "/page/", "kratkoe-soderzhanie", "policy")):
+                continue
+            if full_href.rstrip("/") in (KRATKOED_URL, f"{KRATKOED_URL}/{subj_path}"):
+                continue
+
+            title = " ".join(a.get_text(" ", strip=True).split())
+            if len(title) < 5 or full_href in seen:
+                continue
+
+            haystack = f"{title.lower()} {low_href}"
+            score = 0
+            if any(kw in haystack for kw in keywords):
+                score += 5
+            if re.search(rf"(?:^|\D){re.escape(grade)}(?:\D|$)", haystack):
+                score += 4
+            if author_query and author_query.strip().lower() in haystack:
+                score += 8
+            if score < 5:
+                continue
+
+            seen.add(full_href)
+            books.append((score, title[:70], full_href))
+
+        if books:
+            break
+
+    books.sort(key=lambda x: (-x[0], x[1].lower()))
+    return [(t, u) for _, t, u in books[:20]], any_blocked and not books
+
+
+async def parse_kratkoed_summary_from_book(
+    session: aiohttp.ClientSession,
+    book_url: str,
+    grade: str,
+    subject_slug: str,
+    paragraph: str,
+) -> tuple[Optional[str], str, bool]:
+    par_digits = re.findall(r"\d+", paragraph)
+    target_num = int(par_digits[0]) if par_digits else -1
+
+    # Прямая ссылка на параграф
+    if book_url and "kratkoe-soderzhanie" in book_url.lower():
+        html, blocked = await fetch_kratkoed_html(session, book_url)
+        if html and not blocked:
+            return book_url, _extract_kratkoed_text(html), False
+        return book_url, "", blocked
+
+    if not book_url or KRATKOED_URL not in book_url:
+        return None, "", False
+
+    book_html, blocked = await fetch_kratkoed_html(session, book_url)
+    if not book_html:
+        return book_url, "", blocked
+
+    soup = BeautifulSoup(book_html, "lxml")
+    entries: list[tuple[str, str, int, int]] = []
+    seen_urls: set[str] = set()
+
+    for a in soup.select("a[href]"):
+        raw_href = (a.get("href") or "").strip()
+        if not raw_href or raw_href.startswith("#"):
+            continue
+        full_href = urljoin(book_url, raw_href)
+        if KRATKOED_URL not in full_href or full_href in seen_urls:
+            continue
+        low_href = full_href.lower()
+        text = " ".join(a.get_text(" ", strip=True).split())
+        haystack = f"{text.lower()} {low_href}"
+
+        # Поддержка диапазонов §10-11 / 10-11 / %c2%a710-11
+        m_range = re.search(r"(?:%c2%a7|§|par|paragraf)?[-_]?(\d{1,3})[-–—](\d{1,3})(?:/|$|-|\?)", haystack)
+        if m_range:
+            s_n, e_n = int(m_range.group(1)), int(m_range.group(2))
+            if 0 < s_n <= e_n <= s_n + 5 and s_n < 1900:
+                seen_urls.add(full_href)
+                entries.append((text[:60] or f"§{s_n}-{e_n}", full_href, s_n, e_n))
+                continue
+
+        m_single = re.search(r"(?:%c2%a7|§|paragraf)[-_\s]*(\d{1,3})(?!\d)", haystack)
+        if m_single:
+            n = int(m_single.group(1))
+            if 0 < n < 300:
+                seen_urls.add(full_href)
+                entries.append((text[:60] or f"§{n}", full_href, n, n))
+
+    picked = _pick_best_paragraph_url(entries, target_num) if (entries and target_num > 0) else None
+    if not picked:
+        return book_url, "", blocked
+
+    best_url, _ = picked
+    page_html, page_blocked = await fetch_kratkoed_html(session, best_url)
+    if not page_html:
+        return best_url, "", page_blocked
+    txt = _extract_kratkoed_text(page_html)
+    return best_url, txt, page_blocked and not bool(txt)
+
 # ----------------------------- KEYBOARDS ----------------------------- #
 def grades_kb() -> InlineKeyboardMarkup:
     buttons = []
@@ -1538,7 +1765,7 @@ def subjects_kb() -> InlineKeyboardMarkup:
 def mode_kb(subject_slug: str = "") -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(text="📘 Упражнения и ответы (ГДЗ)", callback_data="mode:gdz")],
-        [InlineKeyboardButton(text="📝 Краткий пересказ § (gdztube)", callback_data="mode:summary")],
+        [InlineKeyboardButton(text="📝 Краткий пересказ § (kratkoed)", callback_data="mode:summary")],
     ]
     if subject_slug == "geografiya":
         rows.append([InlineKeyboardButton(text="🗺 Контурные карты (ГДЗ)", callback_data="mode:maps")])
@@ -1656,12 +1883,14 @@ async def _load_books_for_subject(
     subject_slug: str,
     mode: str = "gdz",
 ) -> None:
-    site_label = "gdztube.com" if mode == "summary" else "gdz.ru"
+    site_label = "kratkoed.ru" if mode == "summary" else "gdz.ru"
     await call.message.edit_text(f"Ищу учебники на {site_label}...")
 
     summary_captcha = False
     if mode == "summary":
-        books, summary_captcha = await search_gdztube_books(http_session, grade, subject_slug)
+        books, summary_captcha = await search_kratkoed_books(http_session, grade, subject_slug)
+        if not books:
+            books, summary_captcha = await search_gdztube_books(http_session, grade, subject_slug)
     elif mode == "maps":
         all_geo = await search_books(http_session, grade, "geografiya")
         books = [
@@ -1686,7 +1915,7 @@ async def _load_books_for_subject(
     if mode == "maps":
         header = f"Контурные карты для <b>{grade} класса</b> (приоритет 2024+):"
     elif mode == "summary":
-        header = f"Выбери учебник для <b>краткого пересказа</b> ({grade} класс, gdztube.com):"
+        header = f"Выбери учебник для <b>краткого пересказа</b> ({grade} класс, kratkoed.ru):"
     elif subject_slug == "algebra":
         header = f"Учебники для <b>{grade} класса</b> (сначала Макарычев и Миндюк):"
     elif subject_slug == "english":
@@ -1855,7 +2084,9 @@ async def select_book_url_or_author(
         return
 
     if mode == "summary":
-        books, _ = await search_gdztube_books(http_session, grade, subject_slug, author_query=text)
+        books, _ = await search_kratkoed_books(http_session, grade, subject_slug, author_query=text)
+        if not books:
+            books, _ = await search_gdztube_books(http_session, grade, subject_slug, author_query=text)
     else:
         books = await search_books(http_session, grade, subject_slug, author_query=text)
 
@@ -1883,21 +2114,36 @@ async def _send_summary(
     subject = str(data.get("subject", ""))
     book_url = str(data.get("book_url", ""))
 
-    status_msg = await message.answer("Ищу краткий пересказ на gdztube.com (без тезисов)...")
+    status_msg = await message.answer("Ищу краткий пересказ...")
 
     par_digits = re.findall(r"\d+", paragraph)
     par_key = par_digits[0] if par_digits else paragraph.strip()
     summary_images: list[str] = []
     is_captcha = False
 
+    is_kratkoed = bool(book_url) and (KRATKOED_URL in book_url or "kratkoed" in book_url.lower())
+    is_bakulin = bool(book_url) and (BAKULIN_URL in book_url or "gdzbakulin" in book_url.lower())
     use_gdztube = (not book_url) or (GDZTUBE_URL in book_url) or ("gdztube" in book_url.lower())
-    cache_key = f"gdztube:{par_key}" if use_gdztube else par_key
+
+    if is_kratkoed:
+        cache_key = f"kratkoed:{par_key}"
+    elif use_gdztube:
+        cache_key = f"gdztube:{par_key}"
+    else:
+        cache_key = par_key
 
     cached = await get_cached_summary(grade, subject, book_url, cache_key)
     if cached and cached[0] and cached[1]:
         result_url, summary_text = cached
         source_label = "из кэша"
-    elif use_gdztube:
+    elif is_kratkoed:
+        result_url, summary_text, is_captcha = await parse_kratkoed_summary_from_book(
+            http_session, book_url, grade, subject, par_key
+        )
+        if result_url and summary_text:
+            await save_cached_summary(grade, subject, book_url, cache_key, result_url, summary_text)
+        source_label = "с kratkoed.ru"
+    elif use_gdztube and not is_bakulin:
         result_url, summary_text, is_captcha = await parse_gdztube_summary_from_book(
             http_session, book_url, grade, subject, par_key
         )
