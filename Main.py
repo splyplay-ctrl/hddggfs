@@ -52,6 +52,7 @@ logger = logging.getLogger("gdz_bot")
 
 BASE_URL = os.getenv("GDZ_BASE_URL", "https://gdz.ru").rstrip("/")
 BAKULIN_URL = os.getenv("BAKULIN_BASE_URL", "https://gdzbakulin.ru").rstrip("/")
+GDZTUBE_URL = os.getenv("GDZTUBE_BASE_URL", "https://gdztube.com").rstrip("/")
 
 HEADERS = {
     "User-Agent": (
@@ -1135,6 +1136,377 @@ async def download_image_raw(
         return None
 
 
+
+# -------------------- ПАРСЕР КРАТКИХ ПЕРЕСКАЗОВ (gdztube.com) -------------------- #
+def _is_gdztube_captcha_or_block(html: str) -> bool:
+    if not html:
+        return True
+    low = html.lower()
+    if len(html) < 400:
+        return True
+    markers = (
+        "smartcaptcha",
+        "showcaptcha",
+        "g-recaptcha",
+        "hcaptcha",
+        "cf-turnstile",
+        "challenge-platform",
+        "подтвердите, что вы не робот",
+        "проверка безопасности",
+        "вы не робот",
+        "captcha",
+    )
+    if any(m in low for m in markers):
+        # Если на странице уже есть нормальный контент статьи — не считаем это блокировкой
+        if "тезисы" in low or "параграф" in low and len(html) > 8000:
+            return False
+        return True
+    return False
+
+
+async def fetch_html_playwright(url: str) -> Optional[str]:
+    """Открывает страницу через Playwright 1.50.0 (fallback при капче/JS-защите)."""
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        return None
+
+    browser = None
+    try:
+        async with SCRAPE_SEMAPHORE:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--no-sandbox",
+                        "--disable-setuid-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--no-zygote",
+                    ],
+                )
+                context = await browser.new_context(
+                    viewport={"width": 1280, "height": 900},
+                    user_agent=HEADERS["User-Agent"],
+                    locale="ru-RU",
+                    ignore_https_errors=True,
+                )
+                page = await context.new_page()
+                page.set_default_timeout(min(REQUEST_TIMEOUT, 20) * 1000)
+
+                async def _route_filter(route):
+                    req_url = route.request.url.lower()
+                    if any(
+                        bad in req_url
+                        for bad in (
+                            "googletagmanager", "google-analytics", "yandex.ru/metrika",
+                            "doubleclick", "adsystem", "prebid", "mc.yandex",
+                        )
+                    ):
+                        await route.abort()
+                        return
+                    await route.continue_()
+
+                await page.route("**/*", _route_filter)
+                await page.goto(url, wait_until="domcontentloaded", timeout=min(REQUEST_TIMEOUT, 20) * 1000)
+                await page.wait_for_timeout(1200)
+                html = await page.content()
+                await context.close()
+                await browser.close()
+                browser = None
+                return html
+    except Exception as exc:
+        logger.debug("Playwright fetch не удался для %s: %s", url, exc)
+        return None
+    finally:
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+
+
+async def fetch_gdztube_html(session: aiohttp.ClientSession, url: str) -> tuple[Optional[str], bool]:
+    """
+    Загружает HTML с gdztube.com.
+    Возвращает (html, is_captcha).
+    Если aiohttp наткнулся на капчу/JS-проверку — пробует Playwright.
+    """
+    html = await fetch_html(session, url)
+    if html and not _is_gdztube_captcha_or_block(html):
+        return html, False
+
+    pw_html = await fetch_html_playwright(url)
+    if pw_html and not _is_gdztube_captcha_or_block(pw_html):
+        return pw_html, False
+
+    return html or pw_html, True
+
+
+def _extract_gdztube_summary_no_theses(html: str) -> str:
+    """
+    Извлекает краткий пересказ с gdztube.com, полностью ВЫРЕЗАЯ разделы «Тезисы»
+    (как сам заголовок «Тезисы», так и последующий список пунктов ul/ol до следующего заголовка).
+    """
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup.select(
+        "script, style, nav, header, footer, aside, form, .ads, .banner, .menu, "
+        ".comments, .comment-respond, .cookie, .cookies, .cookie-banner, "
+        ".privacy, .share, .social, .breadcrumbs, .toc, .table-of-contents"
+    ):
+        tag.decompose()
+
+    container = soup.select_one(
+        ".entry-content, .post-content, article, .content, main, #content"
+    ) or soup.body
+    if not container:
+        return ""
+
+    # Удаляем cookie-баннер по тексту, если не попал под CSS-класс
+    for el in list(container.find_all(["div", "section", "p"])):
+        t = " ".join(el.get_text(" ", strip=True).lower().split())
+        if len(t) < 220 and (
+            "использование файлов cookie" in t
+            or "политикой конфиденциальности" in t
+            or "находясь на сайте, вы даёте согласие" in t
+        ):
+            el.decompose()
+
+    blocks: list[str] = []
+    skip_theses_list = False
+    theses_heading_level: Optional[int] = None
+
+    for el in container.find_all(["h1", "h2", "h3", "h4", "p", "ul", "ol"]):
+        if el.name == "p" and el.find_parent(["ul", "ol"]):
+            continue
+
+        txt = " ".join(el.get_text(" ", strip=True).split())
+        if not txt:
+            continue
+        low = txt.lower().strip(" :.—-")
+
+        # Если встретили заголовок или строку «Тезисы» — включаем режим вырезания
+        if el.name in ("h2", "h3", "h4", "p") and re.fullmatch(r"(?:краткие\s+)?тезис(?:ы)?(?:\s+к\s+пункту|\s+параграфа)?", low):
+            skip_theses_list = True
+            theses_heading_level = int(el.name[1]) if el.name.startswith("h") else 4
+            continue
+
+        if skip_theses_list:
+            # Пропускаем списки и короткие строки тезисов
+            if el.name in ("ul", "ol"):
+                skip_theses_list = False
+                continue
+            if el.name in ("h1", "h2", "h3", "h4"):
+                cur_level = int(el.name[1])
+                if theses_heading_level is None or cur_level <= theses_heading_level or not low.startswith("тезис"):
+                    skip_theses_list = False
+                    theses_heading_level = None
+                else:
+                    continue
+            else:
+                # Обычный абзац после «Тезисы» (например «• 1552 г. — ...»): пропускаем
+                if txt.startswith(("•", "-", "—", "*")) or len(txt) < 160:
+                    continue
+                skip_theses_list = False
+
+        if el.name in ("ul", "ol"):
+            # Если внутри списка явно тезисы (или он идёт без вводного текста), не добавляем
+            items = [" ".join(li.get_text(" ", strip=True).split()) for li in el.find_all("li")]
+            if not items:
+                continue
+            for it in items:
+                if len(it) >= 15:
+                    blocks.append(f"• {it}")
+            continue
+
+        if len(txt) < 12:
+            continue
+        if any(
+            skip in low
+            for skip in (
+                "читать далее",
+                "поделиться",
+                "комментари",
+                "подписаться",
+                "все права защищены",
+                "содержание",
+                "политикой конфиденциальности",
+                "файлов cookie",
+                "согласен",
+            )
+        ):
+            continue
+
+        if el.name in ("h1", "h2", "h3", "h4"):
+            blocks.append(f"\n<b>{txt}</b>")
+        else:
+            blocks.append(txt)
+
+    return "\n".join(blocks).strip()
+
+
+async def search_gdztube_books(
+    session: aiohttp.ClientSession,
+    grade: str,
+    subject_slug: str,
+    author_query: Optional[str] = None,
+) -> tuple[list[tuple[str, str]], bool]:
+    """
+    Ищет учебники на gdztube.com:
+    - для географии сначала заходит на https://gdztube.com/geografiya/
+    - для остальных предметов (история и др.) на /kratkij-pereskaz/{grade}-klass/ или /kratkij-pereskaz/
+    Возвращает (books, is_captcha).
+    """
+    if subject_slug == "geografiya":
+        index_urls = [
+            f"{GDZTUBE_URL}/geografiya/",
+            f"{GDZTUBE_URL}/kratkij-pereskaz/{grade}-klass/",
+        ]
+    else:
+        index_urls = [
+            f"{GDZTUBE_URL}/kratkij-pereskaz/{grade}-klass/",
+            f"{GDZTUBE_URL}/kratkij-pereskaz/",
+        ]
+
+    keywords = SUMMARY_SUBJECT_SLUGS.get(subject_slug, (subject_slug,))
+    books: list[tuple[int, str, str]] = []
+    seen: set[str] = set()
+    any_captcha = False
+
+    for idx_url in index_urls:
+        html, is_cap = await fetch_gdztube_html(session, idx_url)
+        if is_cap:
+            any_captcha = True
+        if not html:
+            continue
+
+        soup = BeautifulSoup(html, "lxml")
+        for a in soup.select("a[href]"):
+            raw_href = (a.get("href") or "").strip()
+            if not raw_href or raw_href.startswith("#"):
+                continue
+            full_href = urljoin(idx_url, raw_href)
+            if GDZTUBE_URL not in full_href:
+                continue
+            low_href = full_href.lower()
+            if any(bad in low_href for bad in ("/tag/", "/author/", "/page/", "policy", "privacy", "cookie")):
+                continue
+            # Отсекаем конкретные страницы параграфов, нам нужны страницы учебников
+            if re.search(r"/paragraf-\d+", low_href):
+                continue
+            if full_href.rstrip("/") in (GDZTUBE_URL, f"{GDZTUBE_URL}/geografiya", f"{GDZTUBE_URL}/kratkij-pereskaz"):
+                continue
+
+            title = " ".join(a.get_text(" ", strip=True).split())
+            if len(title) < 4:
+                continue
+            if full_href in seen:
+                continue
+
+            haystack = f"{title.lower()} {low_href}"
+            score = 0
+            if subject_slug == "geografiya" and "/geografiya/" in low_href:
+                score += 6
+            if "/kratkij-pereskaz/" in low_href:
+                score += 4
+            if any(kw in haystack for kw in keywords):
+                score += 4
+            if re.search(rf"(?:^|\D){re.escape(grade)}(?:\D|$)", haystack):
+                score += 5
+            if author_query and author_query.strip().lower() in haystack:
+                score += 8
+            if score < 5:
+                continue
+
+            seen.add(full_href)
+            books.append((score, title[:70], full_href))
+
+        if books:
+            break
+
+    books.sort(key=lambda x: (-x[0], x[1].lower()))
+    return [(t, u) for _, t, u in books[:20]], any_captcha and not books
+
+
+async def parse_gdztube_summary_from_book(
+    session: aiohttp.ClientSession,
+    book_url: str,
+    grade: str,
+    subject_slug: str,
+    paragraph: str,
+) -> tuple[Optional[str], str, bool]:
+    """
+    Ищет конкретный параграф на gdztube.com (поддерживает сдвоенные /paragraf-10-11/).
+    Возвращает (result_url, clean_text_without_theses, is_captcha).
+    """
+    par_digits = re.findall(r"\d+", paragraph)
+    target_num = int(par_digits[0]) if par_digits else -1
+
+    # Если передана уже прямая ссылка на параграф
+    if book_url and re.search(r"/paragraf-\d+", book_url.lower()):
+        html, is_cap = await fetch_gdztube_html(session, book_url)
+        if html and not is_cap:
+            return book_url, _extract_gdztube_summary_no_theses(html), False
+        return book_url, "", is_cap
+
+    if not book_url or GDZTUBE_URL not in book_url:
+        return None, "", False
+
+    book_html, is_cap = await fetch_gdztube_html(session, book_url)
+    if is_cap and not book_html:
+        return book_url, "", True
+    if not book_html:
+        return book_url, "", is_cap
+
+    soup = BeautifulSoup(book_html, "lxml")
+    entries: list[tuple[str, str, int, int]] = []
+    seen_urls: set[str] = set()
+
+    for a in soup.select("a[href]"):
+        raw_href = (a.get("href") or "").strip()
+        if not raw_href or raw_href.startswith("#"):
+            continue
+        full_href = urljoin(book_url, raw_href)
+        if GDZTUBE_URL not in full_href or full_href in seen_urls:
+            continue
+        low_href = full_href.lower()
+        text = " ".join(a.get_text(" ", strip=True).split())
+        haystack = f"{text.lower()} {low_href}"
+
+        # Поддержка /paragraf-10-11/ и одиночных /paragraf-10/
+        m_range = re.search(r"paragraf[-_/](\d{1,3})[-–—](\d{1,3})(?:/|$|\?)", low_href)
+        if not m_range:
+            m_range = re.search(r"(?:§|параграф)\s*(\d{1,3})\s*[-–—/]\s*(\d{1,3})", haystack)
+        if m_range:
+            s_n, e_n = int(m_range.group(1)), int(m_range.group(2))
+            if 0 < s_n <= e_n <= s_n + 5:
+                seen_urls.add(full_href)
+                entries.append((text[:60] or f"§{s_n}-{e_n}", full_href, s_n, e_n))
+                continue
+
+        m_single = re.search(r"paragraf[-_/](\d{1,3})(?:/|$|\?)", low_href)
+        if not m_single:
+            m_single = re.search(r"(?:§|параграф)\s*(\d{1,3})(?!\d)", haystack)
+        if m_single:
+            n = int(m_single.group(1))
+            if 0 < n < 300:
+                seen_urls.add(full_href)
+                entries.append((text[:60] or f"§{n}", full_href, n, n))
+
+    picked = _pick_best_paragraph_url(entries, target_num) if (entries and target_num > 0) else None
+    if picked:
+        best_url, _ = picked
+    elif target_num > 0:
+        best_url = urljoin(book_url.rstrip("/") + "/", f"paragraf-{target_num}/")
+    else:
+        return book_url, "", is_cap
+
+    page_html, page_cap = await fetch_gdztube_html(session, best_url)
+    if not page_html:
+        return best_url, "", page_cap
+    txt = _extract_gdztube_summary_no_theses(page_html)
+    return best_url, txt, page_cap and not bool(txt)
+
 # ----------------------------- KEYBOARDS ----------------------------- #
 def grades_kb() -> InlineKeyboardMarkup:
     buttons = []
@@ -1166,7 +1538,7 @@ def subjects_kb() -> InlineKeyboardMarkup:
 def mode_kb(subject_slug: str = "") -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(text="📘 Упражнения и ответы (ГДЗ)", callback_data="mode:gdz")],
-        [InlineKeyboardButton(text="📝 Краткий пересказ § (gdzbakulin)", callback_data="mode:summary")],
+        [InlineKeyboardButton(text="📝 Краткий пересказ § (gdztube)", callback_data="mode:summary")],
     ]
     if subject_slug == "geografiya":
         rows.append([InlineKeyboardButton(text="🗺 Контурные карты (ГДЗ)", callback_data="mode:maps")])
@@ -1284,11 +1656,12 @@ async def _load_books_for_subject(
     subject_slug: str,
     mode: str = "gdz",
 ) -> None:
-    site_label = "gdzbakulin.ru" if mode == "summary" else "gdz.ru"
+    site_label = "gdztube.com" if mode == "summary" else "gdz.ru"
     await call.message.edit_text(f"Ищу учебники на {site_label}...")
 
+    summary_captcha = False
     if mode == "summary":
-        books = await search_bakulin_books(http_session, grade, subject_slug)
+        books, summary_captcha = await search_gdztube_books(http_session, grade, subject_slug)
     elif mode == "maps":
         all_geo = await search_books(http_session, grade, "geografiya")
         books = [
@@ -1302,9 +1675,10 @@ async def _load_books_for_subject(
     await state.set_state(GDZState.entering_book)
 
     if not books:
-        hint = "Spotlight" if subject_slug == "english" else "Макарычев"
+        cap_note = "\n⚠️ Сайт показал капчу — лучше отправь прямую ссылку на учебник или параграф." if summary_captcha else ""
+        hint = "Мединский" if subject_slug == "istoriya" else ("Spotlight" if subject_slug == "english" else "Макарычев")
         await call.message.edit_text(
-            f"Не удалось автоматически получить список учебников с {site_label}.\n\n"
+            f"Не удалось автоматически получить список учебников с {site_label}.{cap_note}\n\n"
             f"Напиши автора (например: <code>{hint}</code>) или отправь прямую ссылку."
         )
         return
@@ -1312,7 +1686,7 @@ async def _load_books_for_subject(
     if mode == "maps":
         header = f"Контурные карты для <b>{grade} класса</b> (приоритет 2024+):"
     elif mode == "summary":
-        header = f"Выбери учебник для <b>краткого пересказа</b> ({grade} класс, gdzbakulin.ru):"
+        header = f"Выбери учебник для <b>краткого пересказа</b> ({grade} класс, gdztube.com):"
     elif subject_slug == "algebra":
         header = f"Учебники для <b>{grade} класса</b> (сначала Макарычев и Миндюк):"
     elif subject_slug == "english":
@@ -1481,7 +1855,7 @@ async def select_book_url_or_author(
         return
 
     if mode == "summary":
-        books = await search_bakulin_books(http_session, grade, subject_slug, author_query=text)
+        books, _ = await search_gdztube_books(http_session, grade, subject_slug, author_query=text)
     else:
         books = await search_books(http_session, grade, subject_slug, author_query=text)
 
@@ -1509,22 +1883,33 @@ async def _send_summary(
     subject = str(data.get("subject", ""))
     book_url = str(data.get("book_url", ""))
 
-    status_msg = await message.answer("Ищу краткий пересказ на gdzbakulin.ru...")
+    status_msg = await message.answer("Ищу краткий пересказ на gdztube.com (без тезисов)...")
 
     par_digits = re.findall(r"\d+", paragraph)
     par_key = par_digits[0] if par_digits else paragraph.strip()
     summary_images: list[str] = []
+    is_captcha = False
 
-    cached = await get_cached_summary(grade, subject, book_url, par_key)
-    if cached and cached[0] and _is_bakulin_chapter_url(cached[0]) and cached[1]:
+    use_gdztube = (not book_url) or (GDZTUBE_URL in book_url) or ("gdztube" in book_url.lower())
+    cache_key = f"gdztube:{par_key}" if use_gdztube else par_key
+
+    cached = await get_cached_summary(grade, subject, book_url, cache_key)
+    if cached and cached[0] and cached[1]:
         result_url, summary_text = cached
         source_label = "из кэша"
+    elif use_gdztube:
+        result_url, summary_text, is_captcha = await parse_gdztube_summary_from_book(
+            http_session, book_url, grade, subject, par_key
+        )
+        if result_url and summary_text:
+            await save_cached_summary(grade, subject, book_url, cache_key, result_url, summary_text)
+        source_label = "с gdztube.com"
     else:
         result_url, summary_text, summary_images = await parse_bakulin_summary_from_book(
             http_session, book_url, grade, subject, par_key
         )
         if result_url and (summary_text or summary_images):
-            await save_cached_summary(grade, subject, book_url, par_key, result_url, summary_text)
+            await save_cached_summary(grade, subject, book_url, cache_key, result_url, summary_text)
         source_label = "с gdzbakulin.ru"
 
     header = f"<b>§{paragraph} — краткий пересказ</b> ({source_label})\nСсылка: {result_url}"
@@ -1565,9 +1950,15 @@ async def _send_summary(
             return
 
     if not summary_text:
-        await status_msg.edit_text(
-            f"{header}\n\nКартинки и текст не найдены — открой ссылку выше."
-        )
+        if is_captcha:
+            await status_msg.edit_text(
+                f"{header}\n\n⚠️ На gdztube.com сработала капча — автоматический доступ заблокирован. "
+                "Открой ссылку выше в браузере."
+            )
+        else:
+            await status_msg.edit_text(
+                f"{header}\n\nТекст не найден — открой ссылку выше."
+            )
         await message.answer("Можешь написать другой номер параграфа или /start для смены учебника.")
         return
 
