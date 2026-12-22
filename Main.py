@@ -751,7 +751,7 @@ def _extract_bakulin_images(soup: BeautifulSoup, base_url: str, max_items: int =
         for idx, a in enumerate(container.select("a[href]")):
             href = urljoin(base_url, (a.get("href") or "").strip())
             low = href.lower()
-            if any(ext in low for ext in (".png", ".jpg", ".jpeg", ".webp")) and not any(b in low for b in bad_tokens):
+            if re.search(r"\.(png|jpe?g|webp)(\?|$)", low) and not any(b in low for b in bad_tokens):
                 key = _canonical_img_key(href)
                 if key not in seen:
                     seen.add(key)
@@ -1029,52 +1029,109 @@ async def capture_solution_playwright(task_url: str) -> Optional[BufferedInputFi
     except ImportError:
         return None
 
+    browser = None
     try:
         async with SCRAPE_SEMAPHORE:
             async with async_playwright() as p:
-                browser = await p.chromium.launch(headless=True)
-                page = await browser.new_page(viewport={"width": 1280, "height": 900})
-                await page.goto(task_url, wait_until="domcontentloaded", timeout=REQUEST_TIMEOUT * 1000)
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--no-sandbox",
+                        "--disable-setuid-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--no-zygote",
+                    ],
+                )
+                context = await browser.new_context(
+                    viewport={"width": 1280, "height": 900},
+                    user_agent=HEADERS["User-Agent"],
+                    ignore_https_errors=True,
+                )
+                page = await context.new_page()
+                page.set_default_timeout(min(REQUEST_TIMEOUT, 20) * 1000)
+
+                async def _route_filter(route):
+                    req_url = route.request.url.lower()
+                    if any(
+                        bad in req_url
+                        for bad in (
+                            "googletagmanager", "google-analytics", "yandex.ru/metrika",
+                            "doubleclick", "adsystem", "prebid", "mc.yandex",
+                        )
+                    ):
+                        await route.abort()
+                        return
+                    await route.continue_()
+
+                await page.route("**/*", _route_filter)
+                await page.goto(task_url, wait_until="domcontentloaded", timeout=min(REQUEST_TIMEOUT, 20) * 1000)
+                await page.wait_for_timeout(800)
                 await page.add_style_tag(
                     content="""
                     header, footer, nav, aside, .ads, .banner, .reactions, .rating,
+                    .comments, .comment-respond, #comments,
                     [class*="watermark"], [class*="water-mark"], [id*="watermark"] {
                         display: none !important;
                     }
                     """
                 )
                 locator = page.locator(
-                    ".task-img-container, .solution-img, .exercise-img, .task-solution, article, main"
+                    ".task-img-container, .solution-img, .exercise-img, .task-solution, .entry-content, article, main"
                 ).first
                 if await locator.count() > 0:
-                    shot = await locator.screenshot(type="png")
+                    box = await locator.bounding_box()
+                    if box and box.get("height", 0) > 2600:
+                        shot = await page.screenshot(type="jpeg", quality=82, full_page=False)
+                    else:
+                        shot = await locator.screenshot(type="jpeg", quality=85)
                 else:
-                    shot = await page.screenshot(type="png", full_page=False)
+                    shot = await page.screenshot(type="jpeg", quality=82, full_page=False)
+                await context.close()
                 await browser.close()
+                browser = None
+        if not shot or len(shot) < 1000:
+            return None
         digest = hashlib.md5(shot).hexdigest()[:8]
-        return BufferedInputFile(shot, filename=f"{digest}_solution.png")
+        return BufferedInputFile(shot, filename=f"{digest}_solution.jpg")
     except Exception as exc:
-        logger.warning("Playwright скрин не удался для %s: %s", task_url, exc)
+        logger.warning("Playwright (1.50.0) скрин не удался для %s: %s", task_url, exc)
         return None
+    finally:
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                pass
 
 
 async def download_image_raw(
     session: aiohttp.ClientSession, img_url: str, referer: str
 ) -> Optional[BufferedInputFile]:
+    if not img_url or not img_url.startswith(("http://", "https://")):
+        return None
     try:
         headers = {**HEADERS, "Referer": referer}
         async with SCRAPE_SEMAPHORE:
             async with session.get(img_url, headers=headers, timeout=REQUEST_TIMEOUT) as resp:
                 if resp.status != 200:
+                    logger.debug("IMG HTTP %s: %s", resp.status, img_url)
+                    return None
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype and not ctype.startswith("image/"):
+                    logger.debug("IMG non-image Content-Type %s: %s", ctype, img_url)
                     return None
                 raw = await resp.read()
-        if len(raw) < 500:
+        if len(raw) < 800:
             return None
-        ext = ".png" if ".png" in img_url.lower() else ".jpg"
+        # Отсекаем случайные HTML-ответы
+        if raw[:32].lstrip().lower().startswith((b"<!doctype", b"<html", b"<?xml")):
+            return None
+        ext = ".png" if ".png" in img_url.lower() or "png" in ctype else ".jpg"
         digest = hashlib.md5(raw).hexdigest()[:8]
         return BufferedInputFile(raw, filename=f"{digest}_solution{ext}")
     except Exception as exc:
-        logger.warning("Ошибка загрузки картинки %s: %s", img_url, exc)
+        logger.debug("Ошибка загрузки картинки %s: %s", img_url, exc)
         return None
 
 
@@ -1486,9 +1543,10 @@ async def _send_summary(
         try:
             if not sent_any:
                 await status_msg.delete()
+            safe_caption = header[:950] if not sent_any else None
             await message.answer_photo(
                 photo=raw_photo,
-                caption=header if not sent_any else None,
+                caption=safe_caption,
             )
             sent_any = True
         except Exception as exc:
