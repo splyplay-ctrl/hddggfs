@@ -120,6 +120,7 @@ class GDZState(StatesGroup):
     choosing_lookup_type = State() # выбор типа поиска: Страница / Параграф / Номер
     entering_page = State()        # для английского (Spotlight): страница и упражнение
     entering_task = State()        # ввод номера задания, страницы или параграфа
+    translating = State()          # встроенный переводчик RU <-> EN
 
 
 # ----------------------------- DB / CACHE ----------------------------- #
@@ -276,7 +277,9 @@ def _book_sort_key(item: tuple[str, str], subject_slug: str) -> tuple[int, int, 
             return (-15 + year_pen, 0, title_lower)
     elif subject_slug == "english":
         if "spotlight" in haystack or "спотлайт" in haystack:
-            return (-20 + year_pen, 0, title_lower)
+            sb_bonus = -4 if ("student" in haystack or "учебник" in haystack) else 0
+            wb_pen = 6 if ("workbook" in haystack or "рабочая тетрадь" in haystack or "test" in haystack or "контроль" in haystack) else 0
+            return (-20 + year_pen + sb_bonus + wb_pen, 0, title_lower)
 
     authors = PRIORITY_BY_SUBJECT.get(subject_slug, DEFAULT_PRIORITY_AUTHORS)
     for idx, author in enumerate(authors):
@@ -578,17 +581,25 @@ async def parse_task_solution(
             text = " ".join(a.get_text(" ", strip=True).lower().split())
 
             score = 0
-            if re.search(rf"(?:page|str|s|p)[-_]?{re.escape(target_page)}(?:/|$|-|_)", href):
-                score += 10
-            if re.fullmatch(rf"(?:стр\.?|страница|page|p)?\s*{re.escape(target_page)}", text):
+            # Более строгий матчинг страницы, чтобы не открывало другой учебник/раздел
+            if re.search(rf"(?:/|[-_])(?:page|str)[-_]?{re.escape(target_page)}(?:/|$|-|_)", href):
+                score += 12
+            elif re.search(rf"(?:/|[-_])(?:s|p)[-_]?{re.escape(target_page)}(?:/|$|-|_)", href):
+                score += 9
+            if re.fullmatch(rf"(?:стр\.?|страница|page|p\.?|с\.?)?\s*{re.escape(target_page)}", text):
                 score += 8
             if f"стр. {target_page}" in text or f"страница {target_page}" in text or f"page {target_page}" in text:
                 score += 6
-            if score > 0 and page_clean and num_str and re.search(
-                rf"(?:ex|task|nomer|u|n)[-_]?{re.escape(num_str)}(?:/|$|-|_)", href
-            ):
-                score += 4
+            # Если пользователь указал ещё и номер упражнения (например "42 3"), сильно повышаем точное совпадение
+            if score > 0 and page_clean and num_str:
+                if re.search(rf"(?:ex|upr|task|nomer|u|n)[-_]?{re.escape(num_str)}(?:/|$|-|_)", href):
+                    score += 8
+                if re.search(rf"\b(?:ex|упр|зад)\.?\s*{re.escape(num_str)}\b", text):
+                    score += 6
             if score > 0:
+                # Небольшой приоритет ссылкам с теми же годами (2024/2025/2026)
+                if re.search(r"202[4-6]", href):
+                    score += 2
                 page_candidates.append((score, full_href))
 
         if page_candidates:
@@ -1734,6 +1745,53 @@ async def parse_kratkoed_summary_from_book(
     txt = _extract_kratkoed_text(page_html)
     return best_url, txt, page_blocked and not bool(txt)
 
+
+# ----------------------------- TRANSLATOR ----------------------------- #
+async def translate_text_auto(
+    session: aiohttp.ClientSession, text: str, target_lang: Optional[str] = None
+) -> tuple[str, str, str]:
+    """
+    Переводит текст через Google Translate API (gtx).
+    Если target_lang не задан: кириллица -> en, иначе -> ru.
+    Возвращает (translated_text, src_lang, dst_lang).
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return "", "", ""
+    if not target_lang:
+        has_cyrillic = bool(re.search(r"[а-яёА-ЯЁ]", clean))
+        target_lang = "en" if has_cyrillic else "ru"
+
+    url = "https://translate.googleapis.com/translate_a/single"
+    params = {
+        "client": "gtx",
+        "sl": "auto",
+        "tl": target_lang,
+        "dt": "t",
+        "q": clean[:2000],
+    }
+    try:
+        async with session.get(url, params=params, headers=HEADERS, timeout=REQUEST_TIMEOUT) as resp:
+            if resp.status != 200:
+                logger.warning("Translator HTTP %s", resp.status)
+                return "", "", target_lang
+            data = await resp.json(content_type=None)
+        translated_parts = [chunk[0] for chunk in (data[0] or []) if chunk and chunk[0]]
+        translated = "".join(translated_parts).strip()
+        detected = str(data[2] or "auto") if len(data) > 2 else "auto"
+        return translated, detected, target_lang
+    except Exception as exc:
+        logger.warning("Ошибка переводчика: %s", exc)
+        return "", "", target_lang
+
+
+def translator_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад к классам", callback_data="back:grades")],
+        ]
+    )
+
 # ----------------------------- KEYBOARDS ----------------------------- #
 def grades_kb() -> InlineKeyboardMarkup:
     buttons = []
@@ -1745,6 +1803,7 @@ def grades_kb() -> InlineKeyboardMarkup:
             row = []
     if row:
         buttons.append(row)
+    buttons.append([InlineKeyboardButton(text="🌐 Переводчик (RU ↔ EN)", callback_data="open:translator")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -2265,10 +2324,17 @@ async def _send_solution(
         title_part = f"Задание №{task_number}"
 
     caption = f"<b>{title_part}</b> ({source_label})\nСсылка: {result_url}"
+    photo_notice = (
+        "ℹ️ <b>Подсказка по фото:</b>\n"
+        "• <b>1-е фото</b> — главное ГДЗ\n"
+        "• <b>2-е фото</b> — продолжение 1-го ГДЗ или другой год издания\n"
+        "• <b>3-е и 4-е фото</b> — другие годы/варианты"
+    )
 
     photo_file = await capture_solution_playwright(result_url)
     if photo_file:
         await status_msg.delete()
+        await message.answer(photo_notice)
         await message.answer_photo(photo=photo_file, caption=caption)
         await message.answer("Можешь написать следующий запрос или нажать /start для смены учебника.")
         return
@@ -2286,6 +2352,7 @@ async def _send_solution(
         try:
             if not sent_any:
                 await status_msg.delete()
+                await message.answer(photo_notice)
             await message.answer_photo(
                 photo=raw_photo,
                 caption=caption if not sent_any else None,
@@ -2356,6 +2423,58 @@ async def process_task_number(
         message, state, http_session, task_number=num_val, page_number=page_val, lookup_type=lookup_type
     )
 
+
+
+@router.message(Command("translate", "tr"))
+async def cmd_translate(message: Message, state: FSMContext, http_session: aiohttp.ClientSession) -> None:
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) > 1 and parts[1].strip():
+        q = parts[1].strip()
+        translated, src_l, dst_l = await translate_text_auto(http_session, q)
+        if not translated:
+            await message.answer("Не удалось перевести текст. Попробуй ещё раз.")
+            return
+        await message.answer(
+            f"<b>Перевод ({src_l.upper()} → {dst_l.upper()}):</b>\n{translated}",
+            reply_markup=translator_kb(),
+        )
+        return
+
+    await state.set_state(GDZState.translating)
+    await message.answer(
+        "🌐 <b>Встроенный переводчик (RU ↔ EN)</b>\n"
+        "Отправь слово или фразу на русском или английском — переведу автоматически.\n"
+        "Для выхода нажми кнопку ниже или /cancel.",
+        reply_markup=translator_kb(),
+    )
+
+
+@router.callback_query(F.data == "open:translator")
+async def open_translator_btn(call: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(GDZState.translating)
+    await call.message.edit_text(
+        "🌐 <b>Встроенный переводчик (RU ↔ EN)</b>\n"
+        "Отправь слово или фразу на русском или английском — переведу автоматически.\n"
+        "Для выхода нажми кнопку ниже или /cancel.",
+        reply_markup=translator_kb(),
+    )
+    await call.answer()
+
+
+@router.message(GDZState.translating)
+async def process_translation_text(message: Message, http_session: aiohttp.ClientSession) -> None:
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("Отправь текст для перевода.")
+        return
+    translated, src_l, dst_l = await translate_text_auto(http_session, text)
+    if not translated:
+        await message.answer("Не удалось перевести. Попробуй позже или перефразируй.")
+        return
+    await message.answer(
+        f"<b>Перевод ({src_l.upper()} → {dst_l.upper()}):</b>\n{translated}",
+        reply_markup=translator_kb(),
+    )
 
 # ----------------------------- ENTRYPOINT ----------------------------- #
 async def main() -> None:
