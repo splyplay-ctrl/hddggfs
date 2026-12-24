@@ -54,6 +54,7 @@ BASE_URL = os.getenv("GDZ_BASE_URL", "https://gdz.ru").rstrip("/")
 BAKULIN_URL = os.getenv("BAKULIN_BASE_URL", "https://gdzbakulin.ru").rstrip("/")
 GDZTUBE_URL = os.getenv("GDZTUBE_BASE_URL", "https://gdztube.com").rstrip("/")
 KRATKOED_URL = os.getenv("KRATKOED_BASE_URL", "https://kratkoed.ru").rstrip("/")
+GDZKING_URL = os.getenv("GDZKING_BASE_URL", "https://gdzking.ru").rstrip("/")
 
 HEADERS = {
     "User-Agent": (
@@ -79,6 +80,32 @@ SUBJECTS = {
     "География": "geografiya",
     "Биология": "biologiya",
 }
+
+
+SUBJECT_GRADE_RANGES: dict[str, tuple[int, int]] = {
+    "matematika": (1, 6),       # с 7 класса разделяется на Алгебру и Геометрию
+    "algebra": (7, 11),
+    "geometria": (7, 11),
+    "russkii_yazik": (1, 11),
+    "english": (2, 11),
+    "fizika": (7, 11),
+    "himiya": (8, 11),
+    "informatika": (5, 11),
+    "istoriya": (5, 11),
+    "geografiya": (5, 11),
+    "biologiya": (5, 11),
+}
+
+def get_subjects_for_grade(grade: str | int) -> list[tuple[str, str]]:
+    try:
+        g = int(grade)
+    except (TypeError, ValueError):
+        return list(SUBJECTS.items())
+    return [
+        (name, slug)
+        for name, slug in SUBJECTS.items()
+        if SUBJECT_GRADE_RANGES.get(slug, (1, 11))[0] <= g <= SUBJECT_GRADE_RANGES.get(slug, (1, 11))[1]
+    ]
 
 SUMMARY_SUBJECT_SLUGS = {
     "istoriya": ("istoriya", "история", "history"),
@@ -1746,6 +1773,277 @@ async def parse_kratkoed_summary_from_book(
     return best_url, txt, page_blocked and not bool(txt)
 
 
+
+# -------------------- ПАРСЕР КРАТКИХ ПЕРЕСКАЗОВ (gdzking.ru) -------------------- #
+def _clean_text_for_html_card(text: str) -> str:
+    """Готовит текст пересказа к аккуратному рендеру в HTML-карточке."""
+    safe = (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+    # Возвращаем теги <b>...</b>, которые мы сами расставили для заголовков
+    safe = safe.replace("&lt;b&gt;", "<b>").replace("&lt;/b&gt;", "</b>")
+    return safe
+
+
+async def render_summary_card_playwright(title: str, summary_text: str) -> Optional[BufferedInputFile]:
+    """
+    Генерирует удобную для чтения с телефона картинку-карточку из текста пересказа
+    через Playwright (без внешних шаблонов и без лишних зависимостей).
+    """
+    if not summary_text or len(summary_text.strip()) < 20:
+        return None
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        return None
+
+    # Ограничиваем объём, чтобы картинка не получилась гигантской
+    body_text = summary_text.strip()
+    if len(body_text) > 4200:
+        body_text = body_text[:4200].rsplit(" ", 1)[0] + "…"
+
+    paragraphs_html = []
+    for line in body_text.split("\n"):
+        l = line.strip()
+        if not l:
+            continue
+        l_safe = _clean_text_for_html_card(l)
+        if l.startswith("<b>") and l.endswith("</b>"):
+            paragraphs_html.append(f"<h2>{l_safe[3:-4]}</h2>")
+        elif l.startswith("•"):
+            paragraphs_html.append(f"<p class='bullet'>{l_safe}</p>")
+        else:
+            paragraphs_html.append(f"<p>{l_safe}</p>")
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<style>
+  body {{
+    margin: 0;
+    padding: 28px;
+    background: #0f172a;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    color: #e2e8f0;
+  }}
+  .card {{
+    max-width: 760px;
+    margin: 0 auto;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 18px;
+    padding: 28px 32px;
+    box-shadow: 0 18px 40px rgba(0,0,0,0.45);
+  }}
+  h1 {{
+    margin: 0 0 16px 0;
+    font-size: 26px;
+    line-height: 1.25;
+    color: #38bdf8;
+    border-bottom: 1px solid #334155;
+    padding-bottom: 12px;
+  }}
+  h2 {{
+    margin: 18px 0 8px 0;
+    font-size: 20px;
+    color: #f8fafc;
+  }}
+  p {{
+    margin: 0 0 10px 0;
+    font-size: 17px;
+    line-height: 1.55;
+    color: #cbd5e1;
+  }}
+  p.bullet {{
+    padding-left: 14px;
+    border-left: 3px solid #38bdf8;
+    color: #e2e8f0;
+  }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>{_clean_text_for_html_card(title)}</h1>
+    {"".join(paragraphs_html)}
+  </div>
+</body>
+</html>"""
+
+    browser = None
+    try:
+        async with SCRAPE_SEMAPHORE:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--no-sandbox",
+                        "--disable-setuid-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-gpu",
+                        "--no-zygote",
+                    ],
+                )
+                context = await browser.new_context(
+                    viewport={"width": 860, "height": 900},
+                    device_scale_factor=2,
+                    ignore_https_errors=True,
+                )
+                page = await context.new_page()
+                await page.set_content(html_doc, wait_until="load")
+                await page.wait_for_timeout(150)
+                card = page.locator(".card")
+                shot = await card.screenshot(type="png")
+                await context.close()
+                await browser.close()
+                browser = None
+        if not shot or len(shot) < 1000:
+            return None
+        digest = hashlib.md5(shot).hexdigest()[:8]
+        return BufferedInputFile(shot, filename=f"{digest}_summary.png")
+    except Exception as exc:
+        logger.warning("Не удалось отрендерить карточку пересказа через Playwright: %s", exc)
+        return None
+    finally:
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+
+
+def _extract_gdzking_text(html: str) -> str:
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup.select(
+        "script, style, nav, header, footer, aside, form, .ads, .banner, .menu, "
+        ".comments, .comment-respond, .cookie, .cookies, .share, .social, "
+        ".breadcrumbs, .toc, .related, .sidebar"
+    ):
+        tag.decompose()
+    container = soup.select_one(
+        ".entry-content, .post-content, article, .content, main, #content"
+    ) or soup.body
+    if not container:
+        return ""
+
+    blocks: list[str] = []
+    for el in container.find_all(["h1", "h2", "h3", "h4", "p", "ul", "ol"]):
+        if el.name == "p" and el.find_parent(["ul", "ol"]):
+            continue
+        txt = " ".join(el.get_text(" ", strip=True).split())
+        if not txt:
+            continue
+        low = txt.lower()
+        if any(
+            skip in low
+            for skip in (
+                "читать далее", "поделиться", "комментари", "подписаться",
+                "все права защищены", "файлов cookie", "политикой конфиденциальности",
+            )
+        ):
+            continue
+        if el.name in ("ul", "ol"):
+            for li in el.find_all("li"):
+                it = " ".join(li.get_text(" ", strip=True).split())
+                if len(it) >= 10:
+                    blocks.append(f"• {it}")
+            continue
+        if len(txt) < 10:
+            continue
+        if el.name in ("h1", "h2", "h3", "h4"):
+            blocks.append(f"\n<b>{txt}</b>")
+        else:
+            blocks.append(txt)
+    return "\n".join(blocks).strip()
+
+
+async def search_gdzking_books(
+    session: aiohttp.ClientSession,
+    grade: str,
+    subject_slug: str,
+    author_query: Optional[str] = None,
+) -> list[tuple[str, str]]:
+    """Ищет учебники пересказов на gdzking.ru (приоритет географии и физики)."""
+    # Известный прямой учебник по географии 7 класс Алексеев
+    known_books: list[tuple[str, str]] = []
+    if subject_slug == "geografiya" and str(grade) == "7":
+        known_books.append((
+            "География 7 класс Алексеев (пересказы)",
+            f"{GDZKING_URL}/pereskazy/geography-7kl-alekseev",
+        ))
+
+    index_url = f"{GDZKING_URL}/pereskazy/"
+    html = await fetch_html(session, index_url)
+    if not html:
+        return known_books
+
+    subj_tokens = {
+        "geografiya": ("geography", "geograf", "географ"),
+        "fizika": ("physics", "fizik", "физик"),
+        "istoriya": ("history", "istor", "истор"),
+        "biologiya": ("biology", "biolog", "биолог"),
+    }.get(subject_slug, (subject_slug,))
+
+    soup = BeautifulSoup(html, "lxml")
+    results: list[tuple[int, str, str]] = []
+    seen = {u for _, u in known_books}
+
+    for a in soup.select("a[href]"):
+        raw_href = (a.get("href") or "").strip()
+        if not raw_href or raw_href.startswith("#"):
+            continue
+        full_href = urljoin(index_url, raw_href).split("?", 1)[0]
+        if GDZKING_URL not in full_href or "/pereskazy/" not in full_href:
+            continue
+        if "paragraph-" in full_href.lower() or full_href.rstrip("/") == f"{GDZKING_URL}/pereskazy":
+            continue
+        if full_href in seen:
+            continue
+
+        title = " ".join(a.get_text(" ", strip=True).split())
+        haystack = f"{title.lower()} {full_href.lower()}"
+        score = 0
+        if any(t in haystack for t in subj_tokens):
+            score += 6
+        if re.search(rf"(?:^|\D){re.escape(str(grade))}(?:kl|klass|-|\D|$)", haystack):
+            score += 5
+        if author_query and author_query.strip().lower() in haystack:
+            score += 8
+        if score < 6:
+            continue
+
+        seen.add(full_href)
+        results.append((score, title[:70] or full_href.split("/")[-1], full_href))
+
+    results.sort(key=lambda x: (-x[0], x[1].lower()))
+    return known_books + [(t, u) for _, t, u in results[:19]]
+
+
+async def parse_gdzking_summary_from_book(
+    session: aiohttp.ClientSession,
+    book_url: str,
+    paragraph: str,
+) -> tuple[Optional[str], str]:
+    """Загружает параграф пересказа с gdzking.ru (формат /paragraph-16)."""
+    par_digits = re.findall(r"\d+", paragraph)
+    par_num = par_digits[0] if par_digits else paragraph.strip()
+    clean_book = (book_url or "").split("?", 1)[0].rstrip("/")
+
+    # Если уже передали прямую ссылку на paragraph-XX
+    if "/paragraph-" in clean_book.lower():
+        target_url = clean_book
+    else:
+        target_url = f"{clean_book}/paragraph-{par_num}"
+
+    html = await fetch_html(session, target_url)
+    if not html:
+        html = await fetch_html_playwright(target_url)
+    if not html:
+        return target_url, ""
+    return target_url, _extract_gdzking_text(html)
+
 # ----------------------------- TRANSLATOR ----------------------------- #
 async def translate_text_auto(
     session: aiohttp.ClientSession, text: str, target_lang: Optional[str] = None
@@ -1807,10 +2105,10 @@ def grades_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def subjects_kb() -> InlineKeyboardMarkup:
+def subjects_kb(grade: str | int = 7) -> InlineKeyboardMarkup:
     buttons = []
     row = []
-    for name, slug in SUBJECTS.items():
+    for name, slug in get_subjects_for_grade(grade):
         row.append(InlineKeyboardButton(text=name, callback_data=f"subj:{slug}"))
         if len(row) == 2:
             buttons.append(row)
@@ -1822,9 +2120,14 @@ def subjects_kb() -> InlineKeyboardMarkup:
 
 
 def mode_kb(subject_slug: str = "") -> InlineKeyboardMarkup:
+    summary_label = (
+        "📝 Краткий пересказ § (gdzking)"
+        if subject_slug in ("geografiya", "fizika")
+        else "📝 Краткий пересказ § (kratkoed)"
+    )
     rows = [
         [InlineKeyboardButton(text="📘 Упражнения и ответы (ГДЗ)", callback_data="mode:gdz")],
-        [InlineKeyboardButton(text="📝 Краткий пересказ § (kratkoed)", callback_data="mode:summary")],
+        [InlineKeyboardButton(text=summary_label, callback_data="mode:summary")],
     ]
     if subject_slug == "geografiya":
         rows.append([InlineKeyboardButton(text="🗺 Контурные карты (ГДЗ)", callback_data="mode:maps")])
@@ -1917,7 +2220,7 @@ async def select_grade(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(GDZState.choosing_subject)
     await call.message.edit_text(
         f"Класс: <b>{grade}</b>\nТеперь выбери предмет:",
-        reply_markup=subjects_kb(),
+        reply_markup=subjects_kb(grade),
     )
     await call.answer()
 
@@ -1929,7 +2232,7 @@ async def back_to_subjects(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(GDZState.choosing_subject)
     await call.message.edit_text(
         f"Класс: <b>{grade}</b>\nВыбери предмет:",
-        reply_markup=subjects_kb(),
+        reply_markup=subjects_kb(grade),
     )
     await call.answer()
 
@@ -1942,14 +2245,17 @@ async def _load_books_for_subject(
     subject_slug: str,
     mode: str = "gdz",
 ) -> None:
-    site_label = "kratkoed.ru" if mode == "summary" else "gdz.ru"
+    site_label = "gdzking.ru" if (mode == "summary" and subject_slug in ("geografiya", "fizika")) else ("kratkoed.ru" if mode == "summary" else "gdz.ru")
     await call.message.edit_text(f"Ищу учебники на {site_label}...")
 
     summary_captcha = False
     if mode == "summary":
-        books, summary_captcha = await search_kratkoed_books(http_session, grade, subject_slug)
-        if not books:
-            books, summary_captcha = await search_gdztube_books(http_session, grade, subject_slug)
+        if subject_slug in ("geografiya", "fizika"):
+            books = await search_gdzking_books(http_session, grade, subject_slug)
+        else:
+            books, summary_captcha = await search_kratkoed_books(http_session, grade, subject_slug)
+            if not books:
+                books, summary_captcha = await search_gdztube_books(http_session, grade, subject_slug)
     elif mode == "maps":
         all_geo = await search_books(http_session, grade, "geografiya")
         books = [
@@ -1974,7 +2280,7 @@ async def _load_books_for_subject(
     if mode == "maps":
         header = f"Контурные карты для <b>{grade} класса</b> (приоритет 2024+):"
     elif mode == "summary":
-        header = f"Выбери учебник для <b>краткого пересказа</b> ({grade} класс, kratkoed.ru):"
+        header = f"Выбери учебник для <b>краткого пересказа</b> ({grade} класс):"
     elif subject_slug == "algebra":
         header = f"Учебники для <b>{grade} класса</b> (сначала Макарычев и Миндюк):"
     elif subject_slug == "english":
@@ -2078,6 +2384,13 @@ async def select_book_button(call: CallbackQuery, state: FSMContext) -> None:
             "В Spotlight нумерация сбрасывается на каждой странице (1–10).\n"
             "Напиши <b>страницу и номер</b> (например: <code>42 3</code>) или просто <b>страницу</b>:"
         )
+    elif mode == "maps":
+        await state.update_data(lookup_type="page")
+        await state.set_state(GDZState.entering_task)
+        await call.message.edit_text(
+            f"Выбраны контурные карты: <b>{title}</b>\n\n"
+            "Напиши номер <b>страницы</b> (например: <code>5</code> или <code>12</code>):"
+        )
     elif subject_slug in SUMMARY_SUBJECT_SLUGS:
         await state.set_state(GDZState.choosing_lookup_type)
         await call.message.edit_text(
@@ -2143,9 +2456,12 @@ async def select_book_url_or_author(
         return
 
     if mode == "summary":
-        books, _ = await search_kratkoed_books(http_session, grade, subject_slug, author_query=text)
-        if not books:
-            books, _ = await search_gdztube_books(http_session, grade, subject_slug, author_query=text)
+        if subject_slug in ("geografiya", "fizika"):
+            books = await search_gdzking_books(http_session, grade, subject_slug, author_query=text)
+        else:
+            books, _ = await search_kratkoed_books(http_session, grade, subject_slug, author_query=text)
+            if not books:
+                books, _ = await search_gdztube_books(http_session, grade, subject_slug, author_query=text)
     else:
         books = await search_books(http_session, grade, subject_slug, author_query=text)
 
@@ -2180,11 +2496,14 @@ async def _send_summary(
     summary_images: list[str] = []
     is_captcha = False
 
+    is_gdzking = (subject in ("geografiya", "fizika")) or (bool(book_url) and "gdzking" in book_url.lower())
     is_kratkoed = bool(book_url) and (KRATKOED_URL in book_url or "kratkoed" in book_url.lower())
     is_bakulin = bool(book_url) and (BAKULIN_URL in book_url or "gdzbakulin" in book_url.lower())
     use_gdztube = (not book_url) or (GDZTUBE_URL in book_url) or ("gdztube" in book_url.lower())
 
-    if is_kratkoed:
+    if is_gdzking:
+        cache_key = f"gdzking:{par_key}"
+    elif is_kratkoed:
         cache_key = f"kratkoed:{par_key}"
     elif use_gdztube:
         cache_key = f"gdztube:{par_key}"
@@ -2195,29 +2514,36 @@ async def _send_summary(
     if cached and cached[0] and cached[1]:
         result_url, summary_text = cached
         source_label = "из кэша"
+    elif is_gdzking:
+        result_url, summary_text = await parse_gdzking_summary_from_book(
+            http_session, book_url, par_key
+        )
+        if result_url and summary_text:
+            await save_cached_summary(grade, subject, book_url, cache_key, result_url, summary_text)
+        source_label = "gdzking"
     elif is_kratkoed:
         result_url, summary_text, is_captcha = await parse_kratkoed_summary_from_book(
             http_session, book_url, grade, subject, par_key
         )
         if result_url and summary_text:
             await save_cached_summary(grade, subject, book_url, cache_key, result_url, summary_text)
-        source_label = "с kratkoed.ru"
+        source_label = "kratkoed"
     elif use_gdztube and not is_bakulin:
         result_url, summary_text, is_captcha = await parse_gdztube_summary_from_book(
             http_session, book_url, grade, subject, par_key
         )
         if result_url and summary_text:
             await save_cached_summary(grade, subject, book_url, cache_key, result_url, summary_text)
-        source_label = "с gdztube.com"
+        source_label = "gdztube"
     else:
         result_url, summary_text, summary_images = await parse_bakulin_summary_from_book(
             http_session, book_url, grade, subject, par_key
         )
         if result_url and (summary_text or summary_images):
             await save_cached_summary(grade, subject, book_url, cache_key, result_url, summary_text)
-        source_label = "с gdzbakulin.ru"
+        source_label = "gdzbakulin"
 
-    header = f"<b>§{paragraph} — краткий пересказ</b> ({source_label})\nСсылка: {result_url}"
+    header = f"<b>§{paragraph} — краткий пересказ</b>"
 
     # На gdzbakulin пересказ часто отдаётся картинками — отправляем их в первую очередь
     sent_any = False
@@ -2265,6 +2591,14 @@ async def _send_summary(
                 f"{header}\n\nТекст не найден — открой ссылку выше."
             )
         await message.answer("Можешь написать другой номер параграфа или /start для смены учебника.")
+        return
+
+    card_title = f"§{paragraph} — краткий пересказ"
+    card_img = await render_summary_card_playwright(card_title, summary_text)
+    if card_img:
+        await status_msg.delete()
+        await message.answer_photo(photo=card_img, caption=header)
+        await message.answer("Можешь написать следующий номер параграфа или /start для смены учебника.")
         return
 
     await status_msg.delete()
@@ -2323,7 +2657,7 @@ async def _send_solution(
     else:
         title_part = f"Задание №{task_number}"
 
-    caption = f"<b>{title_part}</b> ({source_label})\nСсылка: {result_url}"
+    caption = f"<b>{title_part}</b> ({source_label})"
     photo_notice = (
         "ℹ️ <b>Подсказка по фото:</b>\n"
         "• <b>1-е фото</b> — главное ГДЗ\n"
@@ -2443,7 +2777,7 @@ async def cmd_translate(message: Message, state: FSMContext, http_session: aioht
     await state.set_state(GDZState.translating)
     await message.answer(
         "🌐 <b>Встроенный переводчик (RU ↔ EN)</b>\n"
-        "Отправь слово или фразу на русском или английском — переведу автоматически.\n"
+        "Отправь текст <b>или фото с текстом</b> — распознаю и переведу автоматически (RU ↔ EN).\n"
         "Для выхода нажми кнопку ниже или /cancel.",
         reply_markup=translator_kb(),
     )
@@ -2454,12 +2788,66 @@ async def open_translator_btn(call: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(GDZState.translating)
     await call.message.edit_text(
         "🌐 <b>Встроенный переводчик (RU ↔ EN)</b>\n"
-        "Отправь слово или фразу на русском или английском — переведу автоматически.\n"
+        "Отправь текст <b>или фото с текстом</b> — распознаю и переведу автоматически (RU ↔ EN).\n"
         "Для выхода нажми кнопку ниже или /cancel.",
         reply_markup=translator_kb(),
     )
     await call.answer()
 
+
+
+async def ocr_image_bytes(session: aiohttp.ClientSession, image_bytes: bytes) -> str:
+    """Извлекает текст с изображения через бесплатный публичный OCR.space API (helloworld)."""
+    try:
+        form = aiohttp.FormData()
+        form.add_field("apikey", os.getenv("OCR_API_KEY", "helloworld"))
+        form.add_field("language", "eng")
+        form.add_field("isOverlayRequired", "false")
+        form.add_field("file", image_bytes, filename="photo.jpg", content_type="image/jpeg")
+        async with session.post("https://api.ocr.space/parse/image", data=form, timeout=REQUEST_TIMEOUT) as resp:
+            if resp.status != 200:
+                return ""
+            data = await resp.json(content_type=None)
+        parsed = data.get("ParsedResults") or []
+        if not parsed:
+            return ""
+        return (parsed[0].get("ParsedText") or "").strip()
+    except Exception as exc:
+        logger.warning("Ошибка OCR: %s", exc)
+        return ""
+
+
+@router.message(GDZState.translating, F.photo)
+async def process_translation_photo(
+    message: Message, bot: Bot, http_session: aiohttp.ClientSession
+) -> None:
+    status = await message.answer("🔍 Распознаю текст с фото и перевожу...")
+    try:
+        photo = message.photo[-1]
+        file_info = await bot.get_file(photo.file_id)
+        buf = await bot.download_file(file_info.file_path)
+        image_bytes = buf.read()
+    except Exception as exc:
+        logger.warning("Не удалось скачать фото для перевода: %s", exc)
+        await status.edit_text("Не удалось загрузить фото. Попробуй отправить ещё раз.")
+        return
+
+    extracted = await ocr_image_bytes(http_session, image_bytes)
+    if not extracted:
+        await status.edit_text("Не удалось распознать текст на фото. Попробуй сделать снимок чётче или ближе.")
+        return
+
+    translated, src_l, dst_l = await translate_text_auto(http_session, extracted)
+    if not translated:
+        await status.edit_text(f"<b>Распознанный текст:</b>\n{extracted}\n\nНе удалось перевести.")
+        return
+
+    await status.delete()
+    await message.answer(
+        f"<b>Распознанный текст:</b>\n{extracted[:1200]}\n\n"
+        f"<b>Перевод ({src_l.upper()} → {dst_l.upper()}):</b>\n{translated[:2200]}",
+        reply_markup=translator_kb(),
+    )
 
 @router.message(GDZState.translating)
 async def process_translation_text(message: Message, http_session: aiohttp.ClientSession) -> None:
